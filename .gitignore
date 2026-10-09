@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# VS Code
+.vscode/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+*.log
+
+# Datos
+*.parquet
+*.csv
+*.xlsx
+*.xls
+*.xlsm
+*.xlsb
+
+# Temporales Excel
+~$*.xlsx
+~$*.xls
