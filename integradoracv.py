@@ -42,13 +42,22 @@ def main():
     print(f"-> Archivo LPC Referencia: {FILE_LPC_REF}")
 
     # 2. Cargar hoja del país en FILE_LPC_REF
-    xl = pd.ExcelFile(FILE_LPC_REF)
-    hoja_objetivo = next(
-        (h for h in xl.sheet_names if h.strip().upper() in [pais, iso2]),
-        xl.sheet_names[0]
-    )
-    print(f"-> Leyendo hoja del catálogo: '{hoja_objetivo}'...")
-    df_lpc_raw = pd.read_excel(xl, sheet_name=hoja_objetivo, dtype=str)
+    if pais in {"BRA", "MEX", "ARG", "COL"}:
+        ar_ref = f"LPC_MELI_{pais}.csv"
+        if os.path.exists(ar_ref):
+            df_lpc_raw = pd.read_csv(ar_ref, dtype=str)
+            print(f"-> Archivo LPC Referencia: {ar_ref}")
+        else:
+            raise FileNotFoundError(f"No se encontró '{ar_ref}'")
+    else:
+        xl = pd.ExcelFile(FILE_LPC_REF)
+        hoja_objetivo = next(
+            (h for h in xl.sheet_names if h.strip().upper() in [pais, iso2]),
+            xl.sheet_names[0]
+        )
+        print(f"-> Archivo LPC Referencia: {FILE_LPC_REF}")
+        print(f"-> Leyendo hoja del catálogo: '{hoja_objetivo}'...")
+        df_lpc_raw = pd.read_excel(xl, sheet_name=hoja_objetivo, dtype=str)
 
     cols_lpc_up = {str(c).strip().upper(): c for c in df_lpc_raw.columns}
 
