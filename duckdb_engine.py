@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Motor Relacional DuckDB:
-- Mantiene 100% de tablas requeridas por excel_builder (skus_90_sin_categoria, etc.).
+Motor Relacional DuckDB Puro:
+- Cero lectura redundante de catálogos LPC (hereda LPC e Item_Type directamente del Parquet).
+- Balanceo Cap-and-Trade 90.99% nativo sobre CATEGORIA_NIQ.
+- Columna 'EAN- From Meli': Exclusivamente Predicted Barcode; si no existe, 'SIN EAN'.
+- Columna 'Item_Type': Literal del catálogo de LPC.
+- Cirugía LPC de descripción interna directa (sin joins a archivos externos).
 - Columna 'Venta Valor' como DOUBLE numérico nativo en aud_items_90 y aud_items_tot.
-- Genera 3 tablas agregadas ultralivianas (~140 filas cada una):
-    * items_al_90_level_categoria (Macro Global para gráficas originales)
-    * cat_metricas_standard (Corte exclusivo de SKUs Standard)
-    * cat_metricas_consolidated (Corte exclusivo de SKUs Consolidated)
+- Genera las tablas agregadas para gráficas e informes ejecutivos.
 """
 
 import os
@@ -17,7 +18,6 @@ from config import (
     PAISES,
     BASE_OUT_DIR,
     FILE_INPUT_PARQUET,
-    FILE_LPC_REF,
     FILE_PHARMA,
     FILE_PERECEDEROS,
     UMBRAL_PAIS,
@@ -66,7 +66,9 @@ class ACVDataEngine:
             END AS Predicted_Barcode,
             COALESCE(NULLIF(TRIM(DESCRIPCION_PRODUCTO), ''), 'SKU_' || SKU) AS Descripcion,
             TRY_CAST(VTS_VALOR AS DOUBLE) AS Venta,
-            NULLIF(TRIM(NANKEY), '') AS NanKey_Base
+            NULLIF(TRIM(NANKEY), '') AS NanKey_Base,
+            NULLIF(TRIM(LPC), '') AS LPC_Base,
+            NULLIF(TRIM(ITEM_TYPE), '') AS Item_Type_Base
         FROM read_parquet('{archivo_in}')
         WHERE TRY_CAST(VTS_VALOR AS DOUBLE) > 0;
         """)
@@ -76,7 +78,7 @@ class ACVDataEngine:
         print(f"-> Transacciones cargadas: {tot_trans:,} | Venta Total: ${tot_vta:,.2f}")
 
     def procesar_catalogo(self):
-        # 1. Base unificada agrupada por SKU
+        # 1. Base unificada agrupada por SKU con LPC e Item_Type nativos
         self.con.execute("""
         CREATE OR REPLACE TABLE items_base AS
         SELECT 
@@ -88,6 +90,8 @@ class ACVDataEngine:
             MAX(Categoria_L1) AS Categoria_L1,
             MAX(NanKey_Base) AS direct_NanKey,
             COALESCE(NULLIF(TRIM(MAX(CATEGORIA_NIQ)), ''), 'CATEGORIA_NO_IDENTIFICADA') AS CATEGORIA_NIQ_BASE,
+            MAX(LPC_Base) AS direct_LPC,
+            MAX(Item_Type_Base) AS direct_Item_Type,
             SUM(Venta) AS Venta_Total
         FROM ventas_unificadas
         GROUP BY SKU;
@@ -222,15 +226,17 @@ class ACVDataEngine:
         tot_abs = self.con.execute("SELECT COUNT(*) FROM deficit_candidates_ranked").fetchone()[0]
         print(f"[ABSORCIÓN] SKUs Absorbidos para Salvar Categorías: {tot_abs:,}")
 
-        # 10. Consolidación Cap-and-Trade
+        # 10. Consolidación Cap-and-Trade (con LPC e Item_Type preservados)
         self.con.execute("""
         CREATE OR REPLACE TABLE pareto_90_base AS
         SELECT Ranking, ID_Cadena, SKU, Predicted_Barcode, Descripcion, Categoria_Completa_MELI, Categoria_L1,
-               Venta_Total, direct_NanKey, Lider_NanKey, CATEGORIA_NIQ, Peso_Venta, Peso_Acumulado, 'ORGANICO' AS Origen_Item
+               Venta_Total, direct_NanKey, Lider_NanKey, CATEGORIA_NIQ, Peso_Venta, Peso_Acumulado, 'ORGANICO' AS Origen_Item,
+               direct_LPC, direct_Item_Type
         FROM pareto_categorizado_acum WHERE Es_Excedente_Recorte = 0
         UNION ALL
         SELECT Ranking, ID_Cadena, SKU, Predicted_Barcode, Descripcion, Categoria_Completa_MELI, Categoria_L1,
-               Venta_Total, direct_NanKey, Lider_NanKey, CATEGORIA_NIQ, Peso_Venta, Peso_Acumulado, 'ABSORBIDO_BALANCEO' AS Origen_Item
+               Venta_Total, direct_NanKey, Lider_NanKey, CATEGORIA_NIQ, Peso_Venta, Peso_Acumulado, 'ABSORBIDO_BALANCEO' AS Origen_Item,
+               direct_LPC, direct_Item_Type
         FROM deficit_candidates_ranked;
         """)
 
@@ -245,11 +251,12 @@ class ACVDataEngine:
             a.Venta_Total,
             (a.Venta_Total / SUM(a.Venta_Total) OVER()) AS Peso_En_Prioritarios,
             (SUM(a.Venta_Total) OVER(ORDER BY a.Venta_Total DESC, a.SKU ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) / SUM(a.Venta_Total) OVER()) AS Acumulado_En_Prioritarios,
-            a.Peso_Venta AS Peso_En_Pais, a.Peso_Acumulado AS Acumulado_En_Pais, a.Origen_Item
+            a.Peso_Venta AS Peso_En_Pais, a.Peso_Acumulado AS Acumulado_En_Pais, a.Origen_Item,
+            a.direct_LPC, a.direct_Item_Type
         FROM pareto_90_base a;
         """)
 
-        # 12. Total 100%
+        # 12. Catálogo Total 100%
         self.con.execute("""
         CREATE OR REPLACE TABLE items_consolidados AS
         SELECT 
@@ -259,57 +266,19 @@ class ACVDataEngine:
             u.Descripcion, u.Categoria_Completa_MELI, u.CATEGORIA_NIQ,
             u.Venta_Total, u.Peso_Venta, u.Peso_Acumulado,
             CASE WHEN p.SKU IS NOT NULL THEN 'DENTRO DEL 90%' ELSE 'FUERA DEL 90% (10% RESTANTE)' END AS Estatus_90,
-            COALESCE(p.Origen_Item, 'FUERA_DEL_90') AS Origen_Item
+            COALESCE(p.Origen_Item, 'FUERA_DEL_90') AS Origen_Item,
+            COALESCE(p.direct_LPC, u.direct_LPC) AS direct_LPC,
+            COALESCE(p.direct_Item_Type, u.direct_Item_Type) AS direct_Item_Type
         FROM pareto_nacional_full u
         LEFT JOIN pareto_items_detalle p ON u.SKU = p.SKU;
         """)
 
     def procesar_auditoria_lpc(self):
-        """Enriquece con catálogos de auditoría, incorpora Venta Valor y genera tablas agregadas para gráficas."""
+        """Aplica auditoría sin releer archivos LPC: usa datos nativos y catálogos de Pharma/Perecederos."""
         print(f"\n-> Aplicando auditoría LPC ({self.filtro_pais})...")
         es_pharma = "1" if self.filtro_pais in ["MEX", "COL", "BRA"] else "0"
 
-        # 1. Cargar LPC Base
-        if os.path.exists(FILE_LPC_REF):
-            if self.filtro_pais in {"BRA", "MEX", "ARG", "COL"}:
-                ar_ref = f"LPC_MELI_{self.filtro_pais}.csv"
-                if os.path.exists(ar_ref):
-                    df_lpc = pd.read_csv(ar_ref, dtype=str)
-                    print(f"-> Archivo LPC Referencia: {ar_ref}")
-                else:
-                    raise FileNotFoundError(f"No se encontró '{ar_ref}'")
-            else:
-                xl = pd.ExcelFile(FILE_LPC_REF)
-                hoja_objetivo = next(
-                    (h for h in xl.sheet_names if h.strip().upper() in [self.filtro_pais, self.iso2]),
-                    xl.sheet_names[0]
-                )
-                print(f"-> Archivo LPC Referencia: {FILE_LPC_REF}")
-                print(f"-> Leyendo hoja del catálogo: '{hoja_objetivo}'...")                    
-                df_lpc = pd.read_excel(xl, sheet_name=hoja_objetivo, dtype=str)
-
-            cols = {str(c).strip().upper(): c for c in df_lpc.columns}
-            col_sku = next((cols[k] for k in cols if "EXTERNAL" in k or k == "SKU"), None)
-            col_lpc = next((cols[k] for k in cols if "LPC" in k), None)
-            col_typ = next((cols[k] for k in cols if "ITEM TYPE" in k or "TYPE" in k or "TIPO" in k), None)
-
-            df_clean = pd.DataFrame({
-                "SKU_RAW": df_lpc[col_sku].astype(str).str.replace(r'\.0$', '', regex=True).str.strip() if col_sku else "",
-                "LPC": df_lpc[col_lpc].fillna("").astype(str).str.strip() if col_lpc else "",
-                "Item_Type": df_lpc[col_typ].fillna("").astype(str).str.strip() if col_typ else ""
-            })
-            self.con.register("df_lpc_t", df_clean)
-            self.con.execute("""
-            CREATE OR REPLACE TABLE ref_lpc AS
-            SELECT LPAD(REGEXP_REPLACE(COALESCE(SKU_RAW, '0'), '[^0-9A-Za-z]', '', 'g'), 13, '0') AS SKU_NORM,
-                   MAX(LPC) AS LPC, MAX(Item_Type) AS Item_Type
-            FROM df_lpc_t WHERE SKU_RAW != '' GROUP BY 1;
-            """)
-            self.con.unregister("df_lpc_t")
-        else:
-            self.con.execute("CREATE OR REPLACE TABLE ref_lpc (SKU_NORM VARCHAR, LPC VARCHAR, Item_Type VARCHAR);")
-
-        # 2. Cargar Pharma
+        # 1. Cargar Pharma
         if self.filtro_pais in ["MEX", "COL", "BRA"] and os.path.exists(FILE_PHARMA):
             df_ph = pd.read_excel(FILE_PHARMA, dtype=str)
             cols_ph = {str(c).strip().upper(): c for c in df_ph.columns}
@@ -326,7 +295,7 @@ class ACVDataEngine:
         else:
             self.con.execute("CREATE OR REPLACE TABLE pharma_ref (PC_NORM VARCHAR, DESC_NORM VARCHAR);")
 
-        # 3. Cargar Perecederos
+        # 2. Cargar Perecederos
         if os.path.exists(FILE_PERECEDEROS):
             df_pr = pd.read_excel(FILE_PERECEDEROS, dtype=str)
             cols_pr = {str(c).strip().upper(): c for c in df_pr.columns}
@@ -340,45 +309,52 @@ class ACVDataEngine:
         else:
             self.con.execute("CREATE OR REPLACE TABLE perecederos_ref (LPC_NORM VARCHAR);")
 
-        # 4. Líderes de Cirugía
+        # 3. Líderes de Cirugía LPC (calculados directamente sobre los datos nativos)
         self.con.execute("""
         CREATE OR REPLACE TABLE lideres_lpc_desc AS
         WITH c AS (
-            SELECT u.Descripcion, r.LPC, r.Item_Type, ROW_NUMBER() OVER (PARTITION BY u.Descripcion ORDER BY u.Ranking ASC, u.SKU ASC) AS rn
-            FROM items_consolidados u JOIN ref_lpc r ON u.SKU = r.SKU_NORM
-            WHERE r.LPC IS NOT NULL AND TRIM(r.LPC) != '' AND UPPER(TRIM(r.LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', 'SIN MATCH', '')
+            SELECT 
+                Descripcion, 
+                direct_LPC AS LPC, 
+                direct_Item_Type AS Item_Type,
+                ROW_NUMBER() OVER (PARTITION BY Descripcion ORDER BY Ranking ASC, SKU ASC) AS rn
+            FROM items_consolidados
+            WHERE direct_LPC IS NOT NULL 
+              AND TRIM(direct_LPC) != '' 
+              AND UPPER(TRIM(direct_LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', 'SIN MATCH', '')
         )
         SELECT Descripcion, LPC AS Lider_LPC, Item_Type AS Lider_Item_Type FROM c WHERE rn = 1;
         """)
 
-        # 5. Tabla aud_items_90 con 'Venta Valor'
+        # 4. Tabla aud_items_90 con 'Venta Valor'
         self.con.execute(f"""
         CREATE OR REPLACE TABLE aud_items_90 AS
         WITH matched AS (
             SELECT 
                 p.*,
                 CASE 
-                    WHEN r.LPC IS NOT NULL AND TRIM(r.LPC) != '' AND UPPER(TRIM(r.LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') THEN TRIM(r.LPC)
-                    WHEN p.NanKey IS NOT NULL AND p.NanKey NOT IN ('', 'SIN NANKEY', 'None') AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' THEN TRIM(ld.Lider_LPC)
+                    WHEN p.direct_LPC IS NOT NULL AND TRIM(p.direct_LPC) != '' AND UPPER(TRIM(p.direct_LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') 
+                        THEN TRIM(p.direct_LPC)
+                    WHEN p.NanKey IS NOT NULL AND p.NanKey NOT IN ('', 'SIN NANKEY', 'None') AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' 
+                        THEN TRIM(ld.Lider_LPC)
                     ELSE 'NO MATCH' 
                 END AS LPC_Final,
                 
                 CASE 
-                    WHEN r.LPC IS NOT NULL AND TRIM(r.LPC) != '' AND UPPER(TRIM(r.LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') 
-                        THEN COALESCE(NULLIF(TRIM(r.Item_Type), ''), 'NO MATCH')
+                    WHEN p.direct_LPC IS NOT NULL AND TRIM(p.direct_LPC) != '' AND UPPER(TRIM(p.direct_LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') 
+                        THEN COALESCE(NULLIF(TRIM(p.direct_Item_Type), ''), 'NO MATCH')
                     WHEN p.NanKey IS NOT NULL AND p.NanKey NOT IN ('', 'SIN NANKEY', 'None') AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' 
                         THEN COALESCE(NULLIF(TRIM(ld.Lider_Item_Type), ''), 'Standard')
                     ELSE 'NO MATCH' 
                 END AS Item_Type_Final,
                 
                 CASE 
-                    WHEN (r.LPC IS NULL OR TRIM(r.LPC) = '' OR UPPER(TRIM(r.LPC)) IN ('NO MATCH', 'NAN', 'NULL', ''))
+                    WHEN (p.direct_LPC IS NULL OR TRIM(p.direct_LPC) = '' OR UPPER(TRIM(p.direct_LPC)) IN ('NO MATCH', 'NAN', 'NULL', ''))
                          AND p.NanKey IS NOT NULL AND p.NanKey NOT IN ('', 'SIN NANKEY', 'None')
                          AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' 
                     THEN 1 ELSE 0 
                 END AS es_cirugia
             FROM pareto_items_detalle p
-            LEFT JOIN ref_lpc r ON p.SKU = r.SKU_NORM
             LEFT JOIN lideres_lpc_desc ld ON p.Descripcion = ld.Descripcion
         ),
         eval_grupos AS (
@@ -471,20 +447,22 @@ class ACVDataEngine:
         FROM seg ORDER BY Ranking_Prioritario ASC;
         """)
 
-        # 6. Tabla aud_items_tot con 'Venta Valor' (Paréntesis corregido en Segmento_Base)
+        # 5. Tabla aud_items_tot con 'Venta Valor'
         self.con.execute(f"""
         CREATE OR REPLACE TABLE aud_items_tot AS
         WITH matched AS (
             SELECT 
                 u.*,
                 COALESCE(a."LPC- From OGRDs  loads", CASE 
-                    WHEN r.LPC IS NOT NULL AND TRIM(r.LPC) != '' AND UPPER(TRIM(r.LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') THEN TRIM(r.LPC)
-                    WHEN u.NanKey IS NOT NULL AND u.NanKey NOT IN ('', 'SIN NANKEY', 'None') AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' THEN TRIM(ld.Lider_LPC)
+                    WHEN u.direct_LPC IS NOT NULL AND TRIM(u.direct_LPC) != '' AND UPPER(TRIM(u.direct_LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') 
+                        THEN TRIM(u.direct_LPC)
+                    WHEN u.NanKey IS NOT NULL AND u.NanKey NOT IN ('', 'SIN NANKEY', 'None') AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' 
+                        THEN TRIM(ld.Lider_LPC)
                     ELSE 'NO MATCH' END) AS LPC_Final,
                 
                 COALESCE(a."Item_Type", CASE 
-                    WHEN r.LPC IS NOT NULL AND TRIM(r.LPC) != '' AND UPPER(TRIM(r.LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') 
-                        THEN COALESCE(NULLIF(TRIM(r.Item_Type), ''), 'NO MATCH')
+                    WHEN u.direct_LPC IS NOT NULL AND TRIM(u.direct_LPC) != '' AND UPPER(TRIM(u.direct_LPC)) NOT IN ('NO MATCH', 'NAN', 'NULL', '') 
+                        THEN COALESCE(NULLIF(TRIM(u.direct_Item_Type), ''), 'NO MATCH')
                     WHEN u.NanKey IS NOT NULL AND u.NanKey NOT IN ('', 'SIN NANKEY', 'None') AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' 
                         THEN COALESCE(NULLIF(TRIM(ld.Lider_Item_Type), ''), 'Standard')
                     ELSE 'NO MATCH' END) AS Item_Type_Final,
@@ -492,7 +470,7 @@ class ACVDataEngine:
                 CASE 
                     WHEN a."Interpretación" LIKE '%Standard-Autocoding_surgery%' THEN 1
                     WHEN a."SKU- Internal Code" IS NULL 
-                         AND (r.LPC IS NULL OR TRIM(r.LPC) = '' OR UPPER(TRIM(r.LPC)) IN ('NO MATCH', 'NAN', 'NULL', ''))
+                         AND (u.direct_LPC IS NULL OR TRIM(u.direct_LPC) = '' OR UPPER(TRIM(u.direct_LPC)) IN ('NO MATCH', 'NAN', 'NULL', ''))
                          AND u.NanKey IS NOT NULL AND u.NanKey NOT IN ('', 'SIN NANKEY', 'None')
                          AND ld.Lider_LPC IS NOT NULL AND TRIM(ld.Lider_LPC) != '' 
                     THEN 1 ELSE 0 
@@ -504,7 +482,6 @@ class ACVDataEngine:
                 a.NanKey AS pareto_NanKey
             FROM items_consolidados u
             LEFT JOIN aud_items_90 a ON u.SKU = a."SKU- Internal Code"
-            LEFT JOIN ref_lpc r ON u.SKU = r.SKU_NORM
             LEFT JOIN lideres_lpc_desc ld ON u.Descripcion = ld.Descripcion
         ),
         eval_grupos AS (
@@ -597,7 +574,7 @@ class ACVDataEngine:
         FROM seg ORDER BY Ranking ASC;
         """)
 
-        # 7. TABLAS DE RESUMEN EJECUTIVO (Summary)
+        # 6. Tablas de Resumen Ejecutivo
         self.con.execute("""
         CREATE OR REPLACE TABLE summary_autocoding_90 AS
         WITH ord AS (
@@ -670,7 +647,7 @@ class ACVDataEngine:
         FROM cnt ORDER BY CASE WHEN Tipo_Empaque = 'INDIVIDUAL' THEN 1 ELSE 2 END ASC;
         """)
 
-       # 8. TABLA PARA LA GRÁFICA ÚNICA (RESPETA 100% CATEGORIA_NIQ OFICIAL)
+        # 7. Tabla para la Gráfica Única (respetando CATEGORIA_NIQ oficial)
         self.con.execute(f"""
         CREATE OR REPLACE TABLE items_al_90_level_categoria AS
         WITH p90_clasif AS (
@@ -721,5 +698,6 @@ class ACVDataEngine:
         tot_tot = self.con.execute("SELECT COUNT(*) FROM aud_items_tot").fetchone()[0]
         print(f"-> Auditoría terminada: {tot_90:,} SKUs al 90% | {tot_tot:,} SKUs al 100%.")
         return tot_90, tot_tot
+
     def close(self):
         self.con.close()

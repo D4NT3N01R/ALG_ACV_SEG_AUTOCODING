@@ -3,7 +3,7 @@
 import os
 
 # 1. Territorio activo ("ARG", "BRA", "CHI", "COL", "MEX", "PER", "URY")
-PAISES = ["URY"]
+PAISES = ["COL"]
 PAIS_ACTIVO = PAISES[0].strip().upper()
 
 # 2. Rutas de salida y entrada dinámicas por país
