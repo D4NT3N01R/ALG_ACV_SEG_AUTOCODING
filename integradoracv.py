@@ -3,8 +3,14 @@
 INTEGRADOR ACV: ORACLE PARQUET + LPC_MELI_7_PAISES.xlsx / CSVs dedicados
 - Usa directamente las variables de config.py.
 - Mapea las columnas reales de extraccionoracle{PAIS}.parquet (UPC, VTS_VALOR, ID_CADENA, NANKEY).
-- Extrae del catálogo LPC: Descripción, CATEGORIA_NIQ, Predicted Barcode, LPC literal e Item_Type.
-- Genera FILE_INPUT_PARQUET (base_balanceo_acv{PAIS}.parquet) completo y listo para duckdb_engine.py.
+- Detecta dinámicamente columnas heterogéneas entre países (incluyendo Brasil):
+    * SKU: 'SKU- Internal Code' o 'External Code'
+    * Descripción: Prioriza 'Descripcion_MELI' / 'Best External Description' evitando 'Processing Group Description'
+    * LPC: 'LPC- From OGRDs loads' o 'LPC'
+    * Item Type: 'Item_Type' o 'Item Type'
+    * Barcode: 'EAN- From Meli' o 'Predicted Barcode'
+- Extrae columnas pasivas opcionales si existen ('LPC Sugerida_y_Normalizada', 'LPC_FINAL_SUGERIDA', 'STATUS_RECUPERADO').
+- Genera base_balanceo_acv{PAIS}.parquet completo y listo para duckdb_engine.py.
 """
 
 import os
@@ -40,11 +46,14 @@ def main():
 
     print(f"-> Base Oracle detectada: {ruta_oracle}")
 
-    # 2. Cargar insumo de LPC (Prioriza CSV dedicado del país si existe; si no, Excel multi-hoja)
+    # 2. Cargar insumo de LPC (Prioriza CSV dedicado del país si existe; si no, Excel multi-país)
     ar_ref_csv = f"LPC_MELI_{pais}.csv"
     if os.path.exists(ar_ref_csv):
         print(f"-> Archivo LPC Referencia (CSV dedicado): {ar_ref_csv}")
         df_lpc_raw = pd.read_csv(ar_ref_csv, dtype=str)
+    elif os.path.exists("LPC_MELI_COL.CSV") and pais == "COL":
+        print("-> Archivo LPC Referencia (CSV dedicado): LPC_MELI_COL.CSV")
+        df_lpc_raw = pd.read_csv("LPC_MELI_COL.CSV", dtype=str)
     elif os.path.exists(FILE_LPC_REF):
         print(f"-> Archivo LPC Referencia (Excel multi-país): {FILE_LPC_REF}")
         xl = pd.ExcelFile(FILE_LPC_REF)
@@ -59,30 +68,83 @@ def main():
 
     cols_lpc_up = {str(c).strip().upper(): c for c in df_lpc_raw.columns}
 
-    def col_lpc(posibles):
-        for p in posibles:
+    def find_col(exact_list, partial_list=None):
+        for p in exact_list:
             if p.upper() in cols_lpc_up:
                 return cols_lpc_up[p.upper()]
+        if partial_list:
+            for k, real in cols_lpc_up.items():
+                for p in partial_list:
+                    if p.upper() in k:
+                        return real
         return None
 
-    c_sku  = col_lpc(["EXTERNAL CODE", "EXTERNAL_CODE", "EXTERNALCODE", "SKU", "ITEM_CODE"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "EXTERNAL" in k or k == "SKU"), None)
-    c_cat  = col_lpc(["CATEGORIA_NIQ", "CATEGORIA NIQ", "NIQ_CATEGORY", "CATEGORY_NIQ"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "CATEGORIA_NIQ" in k or "CAT" in k), None)
-    c_pbc  = col_lpc(["PREDICTED BARCODE", "PREDICTED_BARCODE", "BARCODE", "EAN"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "BARCODE" in k or "EAN" in k), None)
-    c_nan  = col_lpc(["NAN KEY", "NAN_KEY", "NANKEY", "ITEM KEY"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "NAN" in k), None)
-    c_dept = col_lpc(["DEPARTMENT DESCRIPTION", "DEPARTMENT_DESCRIPTION", "DEPARTMENT", "DEPARTAMENTO"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "DEPART" in k or "DEPTO" in k), None)
-    c_desc = col_lpc(["BEST EXTERNAL DESCRIPTION", "DESCRIPTION", "DESCRIPCION", "NIELSEN ITEM DESCRIP"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "DESC" in k), None)
-    c_lpc  = col_lpc(["LPC", "CODIGO LPC", "LPC_DESC", "CATEGORIA LPC"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "LPC" in k), None)
-    c_typ  = col_lpc(["ITEM TYPE", "ITEM_TYPE", "ITEMTYPE", "TYPE", "TIPO"]) or next((cols_lpc_up[k] for k in cols_lpc_up if "ITEM TYPE" in k or "TYPE" in k or "TIPO" in k), None)
+    # Mapeo robusto: soporta tanto formato estándar como formato Brasil
+    c_sku = find_col(
+        ["SKU- INTERNAL CODE", "SKU - INTERNAL CODE", "EXTERNAL CODE", "EXTERNAL_CODE", "EXTERNALCODE", "SKU", "ITEM_CODE", "ITEM CODE"],
+        ["SKU", "EXTERNAL"]
+    )
+
+    # Priorizar la descripción del producto real sobre la descripción del grupo de procesamiento
+    c_desc = find_col(
+        ["DESCRIPCION_MELI", "DESCRIPCION PRODUCTO", "DESCRIPCION_PRODUCTO", "BEST EXTERNAL DESCRIPTION", "DESCRIPTION", "DESCRIPCION", "NIELSEN ITEM DESCRIP"],
+        ["DESCRIPCION_MELI", "DESCRIPCION PRODUCTO", "BEST EXTERNAL", "ITEM DESCRIP"]
+    ) or next((cols_lpc_up[k] for k in cols_lpc_up if "DESC" in k and "GROUP" not in k and "SUPPLIER" not in k and "DEPT" not in k), None)
+
+    c_lpc = find_col(
+        ["LPC- FROM OGRDS LOADS", "LPC - FROM OGRDS LOADS", "LPC", "CODIGO LPC", "LPC_DESC", "CATEGORIA LPC"],
+        ["LPC"]
+    )
+
+    c_typ = find_col(
+        ["ITEM_TYPE", "ITEM TYPE", "ITEMTYPE", "TYPE", "TIPO"],
+        ["ITEM_TYPE", "ITEM TYPE"]
+    )
+
+    c_cat = find_col(
+        ["CATEGORIA_NIQ", "CATEGORIA NIQ", "NIQ_CATEGORY", "CATEGORY_NIQ"],
+        ["CATEGORIA_NIQ", "CAT_NIQ", "CATEGORIA", "CATEGORY"]
+    )
+
+    c_pbc = find_col(
+        ["EAN- FROM MELI", "EAN - FROM MELI", "PREDICTED BARCODE", "PREDICTED_BARCODE", "BARCODE", "EAN"],
+        ["BARCODE", "EAN"]
+    )
+
+    c_nan = find_col(
+        ["NANKEY", "NAN KEY", "NAN_KEY", "ITEM KEY"],
+        ["NAN"]
+    )
+
+    c_dept = find_col(
+        ["CATEGORIA_COMPLETA_MELI", "CATEGORIA COMPLETA MELI", "DEPARTMENT DESCRIPTION", "DEPARTMENT_DESCRIPTION", "MELI COMMERCIAL DEPARTMENTS", "DEPARTMENT", "DEPARTAMENTO"],
+        ["COMPLETA_MELI", "DEPART"]
+    )
+
+    # Columnas pasivas opcionales
+    c_lsug = find_col(
+        ["LPC SUGERIDA_Y_NORMALIZADA", "LPC_SUGERIDA_Y_NORMALIZADA", "LPC_ARMONIZADA", "LPC ARMONIZADA"]
+    )
+
+    c_lili = find_col(
+        ["LPC_FINAL_SUGERIDA", "LPC FINAL SUGERIDA", "LPC_FINAL_PROPUESTA", "LPC FINAL PROPUESTA"]
+    )
+
+    c_strec = find_col(
+        ["STATUS_RECUPERADO", "STATUS RECUPERADO", "ESTATUS_RECUPERADO", "ESTATUS RECUPERADO"]
+    )
 
     if not c_sku or not c_cat:
         raise KeyError(f"En el catálogo faltan columnas obligatorias: SKU={c_sku}, CATEGORIA_NIQ={c_cat}")
 
     print(f"   * SKU Catálogo       : {c_sku}")
+    print(f"   * Descripción        : {c_desc}")
+    print(f"   * LPC literal        : {c_lpc}")
+    print(f"   * Item Type          : {c_typ}")
     print(f"   * CATEGORIA_NIQ      : {c_cat}")
     print(f"   * Predicted Barcode  : {c_pbc}")
     print(f"   * Nan Key            : {c_nan}")
-    print(f"   * LPC literal        : {c_lpc}")
-    print(f"   * Item Type          : {c_typ}")
+    print(f"   * Depto MELI         : {c_dept}")
 
     df_lpc_clean = pd.DataFrame({
         "SKU_RAW": df_lpc_raw[c_sku].fillna("").astype(str).str.replace(r'\.0$', '', regex=True).str.strip() if c_sku else "",
@@ -92,7 +154,10 @@ def main():
         "DEPARTMENT_DESCRIPTION": df_lpc_raw[c_dept].fillna("").astype(str).str.strip() if c_dept else "",
         "DESC_LPC": df_lpc_raw[c_desc].fillna("").astype(str).str.strip() if c_desc else "",
         "LPC": df_lpc_raw[c_lpc].fillna("").astype(str).str.strip() if c_lpc else "",
-        "ITEM_TYPE": df_lpc_raw[c_typ].fillna("").astype(str).str.strip() if c_typ else ""
+        "ITEM_TYPE": df_lpc_raw[c_typ].fillna("").astype(str).str.strip() if c_typ else "",
+        "LPC_SUGERIDA_Y_NORMALIZADA": df_lpc_raw[c_lsug].fillna("").astype(str).str.strip() if c_lsug else "",
+        "LPC_FINAL_SUGERIDA": df_lpc_raw[c_lili].fillna("").astype(str).str.strip() if c_lili else "",
+        "STATUS_RECUPERADO": df_lpc_raw[c_strec].fillna("").astype(str).str.strip() if c_strec else ""
     })
     df_lpc_clean = df_lpc_clean[df_lpc_clean["SKU_RAW"] != ""].copy()
 
@@ -140,7 +205,10 @@ def main():
         MAX(NULLIF(DEPARTMENT_DESCRIPTION, '')) AS DEPARTMENT_DESCRIPTION,
         MAX(NULLIF(DESC_LPC, '')) AS DESC_LPC,
         MAX(NULLIF(LPC, '')) AS LPC,
-        MAX(NULLIF(ITEM_TYPE, '')) AS ITEM_TYPE
+        MAX(NULLIF(ITEM_TYPE, '')) AS ITEM_TYPE,
+        MAX(NULLIF(LPC_SUGERIDA_Y_NORMALIZADA, '')) AS LPC_SUGERIDA_Y_NORMALIZADA,
+        MAX(NULLIF(LPC_FINAL_SUGERIDA, '')) AS LPC_FINAL_SUGERIDA,
+        MAX(NULLIF(STATUS_RECUPERADO, '')) AS STATUS_RECUPERADO
     FROM df_lpc_t
     GROUP BY 1;
     """)
@@ -169,7 +237,10 @@ def main():
             COALESCE(NULLIF(TRIM(TRY_CAST(raw.{r_nan} AS VARCHAR)), ''), lpc.NANKEY) AS NANKEY,
             TRY_CAST(raw.{r_vta} AS DOUBLE) AS VTS_VALOR,
             NULLIF(TRIM(lpc.LPC), '') AS LPC,
-            NULLIF(TRIM(lpc.ITEM_TYPE), '') AS ITEM_TYPE
+            NULLIF(TRIM(lpc.ITEM_TYPE), '') AS ITEM_TYPE,
+            COALESCE(lpc.LPC_SUGERIDA_Y_NORMALIZADA, '') AS LPC_SUGERIDA_Y_NORMALIZADA,
+            COALESCE(lpc.LPC_FINAL_SUGERIDA, '') AS LPC_FINAL_SUGERIDA,
+            COALESCE(lpc.STATUS_RECUPERADO, '') AS STATUS_RECUPERADO
         FROM read_parquet('{ruta_oracle}') raw
         LEFT JOIN maestro_lpc_dedup lpc
             ON LPAD(REGEXP_REPLACE(COALESCE(raw.{r_sku}, '0'), '[^0-9A-Za-z]', '', 'g'), 13, '0') = lpc.SKU_NORM

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Motor Relacional DuckDB Puro:
-- Cero lectura redundante de catálogos LPC (hereda LPC e Item_Type directamente del Parquet).
+- Correcion de redundancia de LPC (hereda LPC e Item_Type directamente del Parquet).
 - Balanceo Cap-and-Trade 90.99% nativo sobre CATEGORIA_NIQ.
 - Columna 'EAN- From Meli': Exclusivamente Predicted Barcode; si no existe, 'SIN EAN'.
 - Columna 'Item_Type': Literal del catálogo de LPC.
