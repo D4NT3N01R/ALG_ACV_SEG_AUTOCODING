@@ -655,14 +655,10 @@ class ACVDataEngine:
                 CATEGORIA_NIQ,
                 "Venta Valor",
                 CASE 
-                    WHEN UPPER(CATEGORIA_NIQ) LIKE '(OUT)%' 
-                         OR UPPER("Interpretación") LIKE '%(OUT)%' 
-                         OR UPPER("LPC- From OGRDs  loads") LIKE '%(OUT)%' THEN 'OUT'
-                    WHEN UPPER(CATEGORIA_NIQ) LIKE '(IN)%' 
-                         OR UPPER("Interpretación") LIKE '%(IN)%' 
-                         OR UPPER("LPC- From OGRDs  loads") LIKE '%(IN)%' THEN 'IN'
+                    WHEN UPPER(CATEGORIA_NIQ) LIKE '(OUT)%' THEN 'OUT'
+                    WHEN UPPER(CATEGORIA_NIQ) LIKE '(IN)%' THEN 'IN'
                     ELSE 'ESTANDAR'
-                END AS Tipo_Segmento
+                    END AS Tipo_Segmento
             FROM aud_items_90
         ),
         p90_agg AS (
