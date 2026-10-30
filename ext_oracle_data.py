@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-EXTRACTOR SEMANAL PARTICIONADO (R -> PYTHON + DUCKDB) - MODO INCREMENTAL RÁPIDO
-- Conserva el query original rápido con /*+ parallel(8) */ y GROUP BY en Oracle.
-- Si SOLO_ULTIMA_SEMANA es True: extrae directamente de Oracle solo esa semana y genera el archivo nuevo sin leer el Parquet previo.
-- Si SOLO_ULTIMA_SEMANA es False: lee el Parquet existente y descarga de forma incremental solo las semanas faltantes.
+EXTRACTOR SEMANAL PARTICIONADO (ORACLE -> DUCKDB -> PARQUET)
+- Parametrizado para ejecución multi-país vía main.py o individual.
+- Modo incremental o última semana meta.
+- Exportación exclusiva a formato Parquet (sin CSV).
 """
 
 import os
@@ -14,7 +14,8 @@ import duckdb
 import pandas as pd
 from config import (
     ORACLE_HOST, ORACLE_PASSWORD, ORACLE_PORT,
-    ORACLE_SERVICE, ORACLE_USER, PAISES
+    ORACLE_SERVICE, ORACLE_USER, PAISES,
+    TOTAL_SEMANAS_META, SOLO_ULTIMA_SEMANA
 )
 
 MAPA_PAIS_CONFIG = {
@@ -35,16 +36,7 @@ MAPA_PAIS_CONFIG = {
     "UY":  {"esquema": "VLDSYS_UY", "iso2": "UY", "cadena_default": "UY370"}
 }
 
-PAIS_ACTIVO = PAISES[0].strip().upper()
-OUT_PARQUET = f"extraccionoracle{PAIS_ACTIVO}.parquet"
-OUT_CSV = f"extraccionoracle{PAIS_ACTIVO}.csv"
 CHUNK_SIZE = 20000
-
-# Meta de semanas (92 para cubrir hasta la semana 42 de 2026)
-TOTAL_SEMANAS_META = 86
-
-# Control PoC: True = procesa solo la última semana meta | False = procesa las semanas totales meta
-SOLO_ULTIMA_SEMANA = True
 
 
 def resolver_archivo_insumos():
@@ -77,14 +69,16 @@ def cargar_insumos(ruta_excel, pais_info):
     if not cadenas:
         cad_def = pais_info["cadena_default"]
         cadenas = [cad_def]
-        print(f"   [AVISO] No se encontraron cadenas en el Excel. Usando default de Teams: ['{cad_def}']")
+        print(f"   [AVISO] Usando cadena default: ['{cad_def}']")
 
     return semanas, cadenas
 
 
-def main():
+def extraer_datos_oracle(pais_cod: str = None, solo_ultima_semana: bool = SOLO_ULTIMA_SEMANA):
     t_global = time.time()
-    pais_cod = PAIS_ACTIVO
+    pais_cod = pais_cod.strip().upper() if pais_cod else PAISES[0].strip().upper()
+    out_parquet = f"extraccionoracle{pais_cod}.parquet"
+
     pais_info = MAPA_PAIS_CONFIG.get(pais_cod, {
         "esquema": f"VLDSYS_{pais_cod}",
         "iso2": pais_cod[:2],
@@ -94,25 +88,22 @@ def main():
     esquema = pais_info["esquema"]
     ruta_insumos = resolver_archivo_insumos()
     semanas, cadenas = cargar_insumos(ruta_insumos, pais_info)
-    
     lista_cadenas_sql = ", ".join(f"'{c}'" for c in cadenas)
 
-    # 1. Completar la lista de semanas en Python directo (0 ms)
+    # 1. Completar semanas si faltan
     if len(semanas) < TOTAL_SEMANAS_META:
         faltantes = TOTAL_SEMANAS_META - len(semanas)
         ult_id = int(semanas[-1])
         nuevas = [str(ult_id + i) for i in range(1, faltantes + 1)]
-        print(f"-> Insumo tiene {len(semanas)} semanas. Extendiendo a {TOTAL_SEMANAS_META} semanas en memoria.")
-        print(f"   Semanas agregadas: {nuevas}")
         semanas.extend(nuevas)
 
-    # 1.1 Filtro PoC: Aislar exclusivamente la última semana si está activo el flag
-    if SOLO_ULTIMA_SEMANA:
+    # 1.1 Aislar la última semana si está activo el flag
+    if solo_ultima_semana:
         ultima_semana = sorted(semanas, key=lambda x: int(x))[-1]
         semanas = [ultima_semana]
-        print(f"-> [MODO POC ACTIVADO] Procesando exclusivamente la última semana meta: {ultima_semana}")
+        print(f"-> [MODO SEMANAL] Extrayendo exclusivamente la última semana meta: {ultima_semana}")
 
-    # 2. Inicializar DuckDB
+    # 2. DuckDB en memoria
     con = duckdb.connect()
     con.execute("PRAGMA threads = 8;")
     con.execute("""
@@ -126,46 +117,30 @@ def main():
         );
     """)
 
-    # 3. Revisar si ya existe el Parquet ÚNICAMENTE si no estamos en modo PoC de 1 semana
     semanas_ya_descargadas = set()
-    if not SOLO_ULTIMA_SEMANA and os.path.exists(OUT_PARQUET):
+    if not solo_ultima_semana and os.path.exists(out_parquet):
         try:
-            res = con.execute(f"SELECT DISTINCT PERIODOS FROM read_parquet('{OUT_PARQUET}')").fetchall()
+            res = con.execute(f"SELECT DISTINCT PERIODOS FROM read_parquet('{out_parquet}')").fetchall()
             semanas_ya_descargadas = {str(r[0]) for r in res}
-            print(f"-> [RESUME] Parquet previo detectado con {len(semanas_ya_descargadas)} semanas.")
-            
-            # Cargar los datos ya existentes a memoria
             con.execute(f"""
                 INSERT INTO raw_stream
-                SELECT 
-                    PERIODOS,
-                    UPC,
-                    NANKEY,
-                    ID_CADENA,
-                    VTS_VALOR,
-                    TRANSACCIONES
-                FROM read_parquet('{OUT_PARQUET}');
+                SELECT PERIODOS, UPC, NANKEY, ID_CADENA, VTS_VALOR, TRANSACCIONES
+                FROM read_parquet('{out_parquet}');
             """)
         except Exception as e:
             print(f"   [AVISO] No se pudo leer Parquet previo: {e}")
             semanas_ya_descargadas = set()
-    elif SOLO_ULTIMA_SEMANA:
-        print("-> [MODO POC] Extracción aislada: Se generará el Parquet con los datos únicos de esta semana.")
 
-    # Semanas que faltan por pedir a Oracle
     semanas_a_procesar = [s for s in semanas if str(s) not in semanas_ya_descargadas]
 
     print("=" * 80)
-    print(f"EXTRACTOR SEMANAL INCREMENTAL (ORACLE -> DUCKDB)")
-    print(f"País              : {pais_cod} ({esquema})")
+    print(f"EXTRACCIÓN ORACLE RAW DATA: {pais_cod} ({esquema})")
     print(f"Cadenas           : {lista_cadenas_sql}")
-    print(f"Total Semanas Meta: {len(semanas)}")
-    print(f"Semanas en Parquet: {len(semanas_ya_descargadas)} (omitidas)")
     print(f"Semanas a extraer : {len(semanas_a_procesar)}")
     print("=" * 80)
 
     if not semanas_a_procesar:
-        print("\n[OK] Todas las semanas ya están en el archivo Parquet. Nada que descargar.")
+        print("\n[OK] Datos ya presentes en Parquet. No se requiere descarga de Oracle.")
     else:
         dsn = f"{ORACLE_HOST}:{ORACLE_PORT}/{ORACLE_SERVICE}"
         conn = oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=dsn)
@@ -173,12 +148,8 @@ def main():
         cursor.arraysize = CHUNK_SIZE
         cursor.prefetchrows = CHUNK_SIZE
 
-        total_nuevas_filas = 0
-
         for idx, fds_id in enumerate(semanas_a_procesar, start=1):
             t_sem = time.time()
-            print(f"\n[{idx}/{len(semanas_a_procesar)}] Procesando semana: {fds_id}...")
-
             query_semana = f"""
                 SELECT /*+ parallel(8) */
                     PERIODOS,
@@ -203,25 +174,15 @@ def main():
                       AND x.NC_PERIODID = {fds_id}
                       AND NVL(x.NC_SLOT2, 0) > 0
                 )
-                GROUP BY 
-                    PERIODOS,
-                    UPC,
-                    NANKEY,
-                    ID_CADENA
+                GROUP BY PERIODOS, UPC, NANKEY, ID_CADENA
             """
 
             try:
                 cursor.execute(query_semana)
                 bloque = cursor.fetchall()
-                filas_semana = len(bloque)
-
-                if filas_semana > 0:
+                if bloque:
                     con.executemany("INSERT INTO raw_stream VALUES (?, ?, ?, ?, ?, ?)", bloque)
-
-                total_nuevas_filas += filas_semana
-                duracion = time.time() - t_sem
-                print(f"   -> Semana {fds_id} OK | {filas_semana:,} SKUs leídos en {duracion:.2f} s")
-
+                print(f"   -> Semana {fds_id} OK | {len(bloque):,} registros en {time.time() - t_sem:.2f} s")
             except Exception as e:
                 print(f"   -> [ERROR] en semana {fds_id}: {e}")
 
@@ -230,14 +191,9 @@ def main():
 
     total_filas = con.execute("SELECT COUNT(*) FROM raw_stream").fetchone()[0]
     if total_filas == 0:
-        print("\n[ALERTA] 0 registros totales. Revisa si las cadenas o semanas existen.")
+        print(f"\n[ALERTA] 0 registros extraídos para {pais_cod}.")
         con.close()
-        return
-
-    # 4. Consolidar y re-exportar
-    print("\n" + "=" * 80)
-    print(f"CONSOLIDANDO Y EXPORTANDO {total_filas:,} REGISTROS TOTALES...")
-    print("=" * 80)
+        return False
 
     con.execute(f"""
         CREATE OR REPLACE TABLE extracion_final AS
@@ -250,31 +206,19 @@ def main():
             ROUND(SUM(VTS_VALOR), 2) AS VTS_VALOR,
             SUM(TRANSACCIONES) AS TRANSACCIONES
         FROM raw_stream
-        GROUP BY 
-            UPC,
-            PERIODOS,
-            NANKEY,
-            ID_CADENA;
+        GROUP BY UPC, PERIODOS, NANKEY, ID_CADENA;
     """)
 
-    con.execute(f"COPY extracion_final TO '{OUT_PARQUET}' (FORMAT PARQUET, COMPRESSION ZSTD);")
-    con.execute(f"COPY extracion_final TO '{OUT_CSV}' (HEADER, DELIMITER ',');")
+    con.execute(f"COPY extracion_final TO '{out_parquet}' (FORMAT PARQUET, COMPRESSION ZSTD);")
 
-    semanas_finales = con.execute("SELECT COUNT(DISTINCT PERIODOS) FROM extracion_final").fetchone()[0]
-    tot_upcs = con.execute("SELECT COUNT(DISTINCT UPC) FROM extracion_final").fetchone()[0]
     tot_vts = con.execute("SELECT SUM(VTS_VALOR) FROM extracion_final").fetchone()[0]
-    filas_consolidadas = con.execute("SELECT COUNT(*) FROM extracion_final").fetchone()[0]
-
-    print(f"[ÉXITO TOTAL] Extracción completada en {time.time() - t_global:.2f} segundos")
-    print(f"  * Archivo Parquet    : {os.path.abspath(OUT_PARQUET)}")
-    print(f"  * Archivo CSV        : {os.path.abspath(OUT_CSV)}")
-    print(f"  * Semanas totales    : {semanas_finales} consolidadas en base")
-    print(f"  * Filas finales      : {filas_consolidadas:,}")
-    print(f"  * UPCs únicos        : {tot_upcs:,}")
-    print(f"  * Venta total ($)    : ${tot_vts:,.2f}")
-    print("=" * 80)
-
+    print(f"[ÉXITO EXTRACCIÓN] {pais_cod}: {total_filas:,} filas guardadas en '{out_parquet}' (${tot_vts:,.2f}) en {time.time() - t_global:.2f} s")
     con.close()
+    return True
+
+
+def main():
+    extraer_datos_oracle()
 
 
 if __name__ == "__main__":

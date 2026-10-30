@@ -2,15 +2,14 @@
 """CONFIGURACIÓN PIPELINE UNIFICADO: BALANCEO ACV + AUDITORÍA AUTOCODING"""
 import os
 
-# 1. Territorio activo ("ARG", "BRA", "CHI", "COL", "MEX", "PER", "URY")
-PAISES = ["COL"]
-PAIS_ACTIVO = PAISES[0].strip().upper()
+# 1. Territorios a procesar en serie (ej. ["BRA", "COL", "MEX", "PER", "URY", "ARG", "CHI"])
+PAISES = ["PER","URY"]
 
-# 2. Rutas de salida y entrada dinámicas por país
+# 2. Rutas de salida y plantilla base de entrada
 BASE_OUT_DIR = "PONDERACION_SALIDA"
-FILE_INPUT_PARQUET = f"base_balanceo_acv{PAIS_ACTIVO}.parquet"
+FILE_INPUT_PARQUET = "base_balanceo_acv.parquet"
 
-#3. Insumos de Auditoría LPC (Jimena / Eber)
+# 3. Insumos de Auditoría LPC (Jimena / Eber)
 FILE_LPC_REF = "LPC_MELI_7_PAISES.xlsx"
 FILE_PHARMA = "CATEGORIAS PHARMA BR, COL Y MEX.xlsx"
 FILE_PERECEDEROS = "LPCS_PERECEDEROS.xlsx"
@@ -26,14 +25,17 @@ MAPA_ISO = {
 }
 
 # 6. Conexión Oracle (Extracción RAW DATA de Transacciones)
-ENABLE_ORACLE = True       # Si es False, permite procesar offline con datos locales
+ENABLE_ORACLE = True       # Si es False, permite procesar con parquets locales existentes
+SOLO_ULTIMA_SEMANA = True  # True: extrae solo la última semana meta | False: proceso incremental completo
+TOTAL_SEMANAS_META = 86
+
 ORACLE_USER = "SIRVALREAD_BR"
 ORACLE_PASSWORD = "rKm6DG2h"
 ORACLE_HOST = "orasirplc01scan.enterprisenet.org"
 ORACLE_PORT = 1521
 ORACLE_SERVICE = "SIRPLC01"
 
-# Mapeo de códigos de país para esquemas Oracle y Batch IDs (VLDSYS_{PAIS} y PSC{PAIS}MELI)
+# Mapeo de códigos de país para esquemas Oracle y Batch IDs
 MAPA_PAIS_ORACLE = {
     "MEX": "MX",
     "PER": "PE",
