@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 PIPELINE UNIFICADO MAESTRO (TRIGGER AUTOMATIZADO)
-- Fase 1: Extracción Oracle transaccional por país (Parquet único semanal).
-- Fase 2: Integración de catálogo LPC y generación de base_balanceo_acv{PAIS}.parquet.
+- Fase 1: Extracción Oracle transaccional por país.
+- Fase 2: Integración de catálogo LPC.
 - Fase 3: Motor DuckDB Cap-and-Trade 90.99% + Auditoría LPC + Generación Excel.
-- Corrección del bug multi-país mediante inyección dinámica de archivo por territorio.
+- Fase 4: Exportación de Dashboard Visual HTML resumen para todos los países.
 """
 
 import os
@@ -15,6 +15,7 @@ from integradoracv import integrar_acv
 from duckdb_engine import ACVDataEngine
 from excel_builder import ExcelReportBuilder
 import duckdb_engine
+from html_dashboard import generar_html_dashboard  # <-- NUEVO
 
 
 def run_pipeline():
@@ -24,7 +25,7 @@ def run_pipeline():
     print("=" * 85)
     print("PIPELINE MAESTRO ACV: EXTRACCIÓN + INTEGRACIÓN + BALANCEO + REPORTE")
     print(f"Territorios a procesar : {', '.join(PAISES)}")
-    print(f"Directorio de salida    : {os.path.abspath(BASE_OUT_DIR)}")
+    print(f"Directorio de salida   : {os.path.abspath(BASE_OUT_DIR)}")
     print("=" * 85)
 
     for idx, pais in enumerate(PAISES, start=1):
@@ -35,12 +36,12 @@ def run_pipeline():
         print(f"=====================================================================")
 
         # -------------------------------------------------------------
-        # FASE 1: EXTRACCIÓN ORACLE (Si ENABLE_ORACLE = True)
+        # FASE 1: EXTRACCIÓN ORACLE
         # -------------------------------------------------------------
         if ENABLE_ORACLE:
             print(f"\n-> [FASE 1/3] Extrayendo datos transaccionales de Oracle ({pais})...")
-            exito_extraccion = extraer_datos_oracle(pais_cod=pais)
-            if not exito_extraccion and not os.path.exists(f"extraccionoracle{pais}.parquet"):
+            exito = extraer_datos_oracle(pais_cod=pais)
+            if not exito and not os.path.exists(f"extraccionoracle{pais}.parquet"):
                 print(f"[OMITIDO] No hay datos de extracción para {pais}. Pasando al siguiente territorio.")
                 continue
         else:
@@ -57,8 +58,6 @@ def run_pipeline():
         # -------------------------------------------------------------
         print(f"\n-> [FASE 3/3] Ejecutando Balanceo Cap-and-Trade y Auditoría ({pais})...")
         archivo_parquet_pais = f"base_balanceo_acv{pais}.parquet"
-
-        # Corrección del bug multi-país: forzar en duckdb_engine el archivo del país actual
         duckdb_engine.FILE_INPUT_PARQUET = archivo_parquet_pais
 
         engine = ACVDataEngine(filtro_pais=pais)
@@ -66,7 +65,6 @@ def run_pipeline():
         engine.procesar_catalogo()
         engine.procesar_auditoria_lpc()
 
-        # Construcción del Excel oficial
         out_excel = os.path.join(BASE_OUT_DIR, f"MELI_{pais}_Auditoria_Autocoding_Final.xlsx")
         print(f"\n-> Construyendo reporte oficial: {os.path.basename(out_excel)}")
 
@@ -75,7 +73,6 @@ def run_pipeline():
         builder.construir_hoja_items(engine.con, "aud_items_90", "Items_al_90%")
         builder.construir_hoja_metricas_categoria(engine.con)
 
-        # Exclusión de Total_de_Items para Brasil por límite de volumen
         if pais not in ["BRA", "BR", "BRASIL"]:
             builder.construir_hoja_items(engine.con, "aud_items_tot", "Total_de_Items")
 
@@ -83,6 +80,11 @@ def run_pipeline():
         engine.close()
 
         print(f"\n-> [ÉXITO TERRITORIO] {pais} completado en {time.time() - t_pais:.2f} s")
+
+    # -------------------------------------------------------------
+    # FASE 4: DASHBOARD VISUAL HTML (RESUMEN EJECUTIVO GLOBAL)
+    # -------------------------------------------------------------
+    generar_html_dashboard()
 
     print("\n" + "=" * 85)
     print(f"EJECUCIÓN GLOBAL FINALIZADA EN {time.time() - t_global:.2f} SEGUNDOS")
