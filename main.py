@@ -1,21 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-PIPELINE UNIFICADO MAESTRO (TRIGGER AUTOMATIZADO)
-- Fase 1: Extracción Oracle transaccional por país.
-- Fase 2: Integración de catálogo LPC.
-- Fase 3: Motor DuckDB Cap-and-Trade 90.99% + Auditoría LPC + Generación Excel.
-- Fase 4: Exportación de Dashboard Visual HTML resumen para todos los países.
+PIPELINE UNIFICADO MAESTRO CON FALLBACK SEMANAL Y NOMBRES DINÁMICOS
 """
 
 import os
 import time
+import duckdb
 from config import BASE_OUT_DIR, PAISES, ENABLE_ORACLE
 from ext_oracle_data import extraer_datos_oracle
 from integradoracv import integrar_acv
 from duckdb_engine import ACVDataEngine
 from excel_builder import ExcelReportBuilder
 import duckdb_engine
-from html_dashboard import generar_html_dashboard  # <-- NUEVO
+from html_dashboard import generar_html_dashboard
 
 
 def run_pipeline():
@@ -23,40 +20,47 @@ def run_pipeline():
     os.makedirs(BASE_OUT_DIR, exist_ok=True)
 
     print("=" * 85)
-    print("PIPELINE MAESTRO ACV: EXTRACCIÓN + INTEGRACIÓN + BALANCEO + REPORTE")
-    print(f"Territorios a procesar : {', '.join(PAISES)}")
-    print(f"Directorio de salida   : {os.path.abspath(BASE_OUT_DIR)}")
+    print("PIPELINE MAESTRO ACV: FALLBACK SEMANAL + AUDITORÍA AUTOCODING LPC")
+    print(f"Territorios : {', '.join(PAISES)}")
     print("=" * 85)
+
+    semanas_por_pais = {}
 
     for idx, pais in enumerate(PAISES, start=1):
         t_pais = time.time()
         pais = pais.strip().upper()
-        print(f"\n=====================================================================")
-        print(f"[{idx}/{len(PAISES)}] INICIANDO PIPELINE COMPLETO PARA: {pais}")
-        print(f"=====================================================================")
+        print(f"\n[{idx}/{len(PAISES)}] PROCESANDO TERRITORIO: {pais}")
 
         # -------------------------------------------------------------
-        # FASE 1: EXTRACCIÓN ORACLE
+        # FASE 1: EXTRACCIÓN ORACLE (CON FALLBACK HACIA ATRÁS)
         # -------------------------------------------------------------
+        semana_num = None
         if ENABLE_ORACLE:
-            print(f"\n-> [FASE 1/3] Extrayendo datos transaccionales de Oracle ({pais})...")
-            exito = extraer_datos_oracle(pais_cod=pais)
+            exito, info_sem = extraer_datos_oracle(pais_cod=pais)
             if not exito and not os.path.exists(f"extraccionoracle{pais}.parquet"):
-                print(f"[OMITIDO] No hay datos de extracción para {pais}. Pasando al siguiente territorio.")
+                print(f"[OMITIDO] No hay datos para {pais}.")
                 continue
+            if info_sem:
+                semana_num = info_sem.get("semana_num")
         else:
-            print(f"\n-> [FASE 1/3] Modo offline activo. Saltando extracción Oracle para {pais}.")
+            # Modo offline: detectar semana desde el Parquet local
+            if os.path.exists(f"extraccionoracle{pais}.parquet"):
+                c_tmp = duckdb.connect()
+                p_max = c_tmp.execute(f"SELECT MAX(PERIODOS) FROM read_parquet('extraccionoracle{pais}.parquet')").fetchone()[0]
+                c_tmp.close()
+                semana_num = str(p_max)
+
+        semana_tag = f"W{semana_num}" if semana_num else "W86"
+        semanas_por_pais[pais] = semana_tag
 
         # -------------------------------------------------------------
         # FASE 2: INTEGRACIÓN CON CATÁLOGO LPC
         # -------------------------------------------------------------
-        print(f"\n-> [FASE 2/3] Integrando con catálogo maestro LPC ({pais})...")
         integrar_acv(pais=pais)
 
         # -------------------------------------------------------------
-        # FASE 3: BALANCEO CAP-AND-TRADE + AUDITORÍA + REPORTE EXCEL
+        # FASE 3: BALANCEO CAP-AND-TRADE Y AUDITORÍA EXCEL
         # -------------------------------------------------------------
-        print(f"\n-> [FASE 3/3] Ejecutando Balanceo Cap-and-Trade y Auditoría ({pais})...")
         archivo_parquet_pais = f"base_balanceo_acv{pais}.parquet"
         duckdb_engine.FILE_INPUT_PARQUET = archivo_parquet_pais
 
@@ -65,8 +69,8 @@ def run_pipeline():
         engine.procesar_catalogo()
         engine.procesar_auditoria_lpc()
 
-        out_excel = os.path.join(BASE_OUT_DIR, f"MELI_{pais}_Auditoria_Autocoding_Final.xlsx")
-        print(f"\n-> Construyendo reporte oficial: {os.path.basename(out_excel)}")
+        out_excel = os.path.join(BASE_OUT_DIR, f"MELI_{pais}_Auditoria_Autocoding_Final_{semana_tag}.xlsx")
+        print(f"\n-> Generando archivo oficial: {os.path.basename(out_excel)}")
 
         builder = ExcelReportBuilder(out_path=out_excel, filtro_pais=pais)
         builder.construir_summary(engine.con)
@@ -79,15 +83,15 @@ def run_pipeline():
         builder.close()
         engine.close()
 
-        print(f"\n-> [ÉXITO TERRITORIO] {pais} completado en {time.time() - t_pais:.2f} s")
+        print(f"-> {pais} completado en {time.time() - t_pais:.2f} s")
 
     # -------------------------------------------------------------
-    # FASE 4: DASHBOARD VISUAL HTML (RESUMEN EJECUTIVO GLOBAL)
+    # FASE 4: DASHBOARD VISUAL HTML (MAPEO DINÁMICO POR PAÍS)
     # -------------------------------------------------------------
-    generar_html_dashboard()
+    generar_html_dashboard(mapa_semanas=semanas_por_pais)
 
     print("\n" + "=" * 85)
-    print(f"EJECUCIÓN GLOBAL FINALIZADA EN {time.time() - t_global:.2f} SEGUNDOS")
+    print(f"PIPELINE FINALIZADO EN {time.time() - t_global:.2f} SEGUNDOS")
     print("=" * 85)
 
 

@@ -27,7 +27,7 @@ MAPA_ISO = {
 # 6. Conexión Oracle (Extracción RAW DATA de Transacciones)
 ENABLE_ORACLE = True       # Si es False, permite procesar con parquets locales existentes
 SOLO_ULTIMA_SEMANA = True  # True: extrae solo la última semana meta | False: proceso incremental completo
-TOTAL_SEMANAS_META = 86
+TOTAL_SEMANAS_META = 93
 
 ORACLE_USER = "SIRVALREAD_BR"
 ORACLE_PASSWORD = "rKm6DG2h"

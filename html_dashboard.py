@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-DASHBOARD VISUAL HTML: RESUMEN EJECUTIVO MULTI-PAÍS (ACV 90%)
-- Lee los Excels generados en PONDERACION_SALIDA.
-- Extrae métricas de Summary y Cobertura de Categorías.
-- Genera un dashboard visual con diseño limpio, tarjetas KPI y tablas coloreadas.
+DASHBOARD VISUAL HTML EMAIL-READY (OPTIMIZADO PARA OUTLOOK / WORD ENGINE)
+- Detecta dinámicamente la semana de cada país desde el nombre del archivo Excel generado.
+- Asigna a cada fila y desglose la semana real correspondiente (ej. W86, W87).
+- Compatible con Outlook: diseño lineal de una columna y estilos inline.
 """
 
 import os
+import re
 import glob
 import pandas as pd
 from datetime import datetime
-from config import BASE_OUT_DIR, PAISES, UMBRAL_PAIS
+from config import BASE_OUT_DIR, PAISES
 
 
 def _limpiar_numero(val):
@@ -25,16 +26,40 @@ def _limpiar_numero(val):
         return 0.0
 
 
-def extraer_datos_excel_pais(ruta_excel, pais):
-    """Extrae las métricas del libro Excel generado para un país."""
+def extraer_semana_de_nombre(nombre_archivo):
+    """Extrae la etiqueta de semana (ej: W86, W92) del nombre del Excel."""
+    m = re.search(r'_(W\d+)', nombre_archivo, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
+    m2 = re.search(r'_(W[A-Za-z0-9]+)', nombre_archivo, re.IGNORECASE)
+    if m2:
+        return m2.group(1).upper()
+    return "S/D"
+
+
+def resolver_ultimo_excel_pais(pais):
+    """Localiza el archivo Excel más reciente del país en BASE_OUT_DIR."""
+    patron = os.path.join(BASE_OUT_DIR, f"MELI_{pais}_Auditoria_Autocoding_Final*.xlsx")
+    candidatos = glob.glob(patron)
+    if not candidatos:
+        return None
+    # Priorizar el archivo modificado más recientemente
+    candidatos.sort(key=os.path.getmtime, reverse=True)
+    return candidatos[0]
+
+
+def extraer_datos_excel_pais(ruta_excel, pais, semana_forzada=None):
     if not os.path.exists(ruta_excel):
         return None
+
+    nombre_archivo = os.path.basename(ruta_excel)
+    semana_pais = semana_forzada if semana_forzada else extraer_semana_de_nombre(nombre_archivo)
 
     xl = pd.ExcelFile(ruta_excel)
     datos_pais = {
         "pais": pais,
-        "archivo": os.path.basename(ruta_excel),
-        "fases": [],
+        "semana": semana_pais,
+        "archivo": nombre_archivo,
         "autocoding_90": [],
         "segmentos_90": [],
         "banded_90": [],
@@ -42,44 +67,34 @@ def extraer_datos_excel_pais(ruta_excel, pais):
             "universo_skus": 0,
             "top90_skus": 0,
             "venta_total": 0.0,
+            "venta_top90": 0.0,
             "autocoding_pct": 0.0,
-            "cobertura_promedio": 0.0
+            "cobertura_real": 0.0
         }
     }
 
-    # 1. Lectura de la hoja Summary
     if "Summary" in xl.sheet_names:
         df_sum = pd.read_excel(xl, sheet_name="Summary", header=None)
 
-        # Localizar fases de balanceo (Filas 5 a 12 aprox)
+        # 1. KPIs Fases
         for idx in range(len(df_sum)):
             val_a = str(df_sum.iloc[idx, 0]).strip()
             if "Universo 100%" in val_a:
+                datos_pais["kpis"]["universo_skus"] = int(_limpiar_numero(df_sum.iloc[idx, 2]))
+                datos_pais["kpis"]["venta_total"] = _limpiar_numero(df_sum.iloc[idx, 3])
                 for f_idx in range(idx, min(idx + 8, len(df_sum))):
-                    fase_nom = str(df_sum.iloc[f_idx, 0]).strip()
-                    skus = int(_limpiar_numero(df_sum.iloc[f_idx, 2]))
-                    venta = _limpiar_numero(df_sum.iloc[f_idx, 3])
-                    pct = _limpiar_numero(df_sum.iloc[f_idx, 4])
-                    if pct > 1.0:
-                        pct /= 100.0
-
-                    datos_pais["fases"].append({
-                        "fase": fase_nom,
-                        "skus": skus,
-                        "venta": venta,
-                        "pct": pct
-                    })
-                    if "Universo 100%" in fase_nom:
-                        datos_pais["kpis"]["universo_skus"] = skus
-                        datos_pais["kpis"]["venta_total"] = venta
-                    elif "Portafolio Final Consolidado" in fase_nom:
-                        datos_pais["kpis"]["top90_skus"] = skus
+                    nom = str(df_sum.iloc[f_idx, 0]).strip()
+                    if "Portafolio Final Consolidado" in nom:
+                        datos_pais["kpis"]["top90_skus"] = int(_limpiar_numero(df_sum.iloc[f_idx, 2]))
+                        datos_pais["kpis"]["venta_top90"] = _limpiar_numero(df_sum.iloc[f_idx, 3])
+                        pct = _limpiar_numero(df_sum.iloc[f_idx, 4])
+                        datos_pais["kpis"]["cobertura_real"] = pct if pct <= 1.0 else pct / 100.0
                 break
 
-        # Localizar Autocoding al 90%
+        # 2. Autocoding
         for idx in range(len(df_sum)):
             val_a = str(df_sum.iloc[idx, 0]).strip()
-            if "AUTOCODIFICACIÓN (TOP 90%)" in val_a or "Autocodificación al 90%" in val_a:
+            if "AUTOCODIFICACIÓN (TOP 90%)" in val_a:
                 for a_idx in range(idx + 2, min(idx + 7, len(df_sum))):
                     lbl = str(df_sum.iloc[a_idx, 0]).strip()
                     if "Total" in lbl or lbl == "nan" or not lbl:
@@ -89,11 +104,11 @@ def extraer_datos_excel_pais(ruta_excel, pais):
                     if pct > 1.0:
                         pct /= 100.0
                     datos_pais["autocoding_90"].append({"label": lbl, "skus": skus, "pct": pct})
-                    if "AUTOCODING" == lbl.upper():
+                    if lbl.upper() == "AUTOCODING":
                         datos_pais["kpis"]["autocoding_pct"] = pct
                 break
 
-        # Localizar Segmentos al 90%
+        # 3. Segmentación Top 90%
         for idx in range(len(df_sum)):
             val_a = str(df_sum.iloc[idx, 0]).strip()
             if "SEGMENTACIÓN" in val_a and "TOP 90%" in val_a:
@@ -108,7 +123,7 @@ def extraer_datos_excel_pais(ruta_excel, pais):
                     datos_pais["segmentos_90"].append({"label": lbl, "skus": skus, "pct": pct})
                 break
 
-        # Localizar Banded Pack al 90%
+        # 4. Banded Pack
         for idx in range(len(df_sum)):
             val_a = str(df_sum.iloc[idx, 0]).strip()
             if "BANDED PACK" in val_a and "TOP 90%" in val_a:
@@ -123,266 +138,184 @@ def extraer_datos_excel_pais(ruta_excel, pais):
                     datos_pais["banded_90"].append({"label": lbl, "skus": skus, "pct": pct})
                 break
 
-    # 2. Cobertura de Categorías
-    if "items_al_90%_level_categoria" in xl.sheet_names:
-        df_cat = pd.read_excel(xl, sheet_name="items_al_90%_level_categoria", skiprows=1)
-        col_cob = next((c for c in df_cat.columns if "% Cobertura" in str(c) or "Cobertura Total" in str(c)), None)
-        if col_cob:
-            vals = pd.to_numeric(df_cat[col_cob].dropna(), errors="coerce").dropna()
-            if len(vals) > 0:
-                prom = vals.mean()
-                datos_pais["kpis"]["cobertura_promedio"] = prom if prom <= 1.0 else prom / 100.0
-
     return datos_pais
 
 
-def generar_html_dashboard():
-    """Compila las métricas de todos los países y genera el HTML en BASE_OUT_DIR."""
+def generar_html_dashboard(mapa_semanas=None):
+    """
+    Genera el HTML usando el mapa de semanas {pais: 'W86', ...} 
+    o leyéndolo automáticamente del nombre del archivo.
+    """
+    mapa_semanas = mapa_semanas or {}
     print("\n" + "=" * 80)
-    print("GENERANDO DASHBOARD VISUAL HTML (RESUMEN ACV 90%)")
+    print("GENERANDO DASHBOARD EMAIL-READY (CON SEMANAS REALES POR PAÍS)")
     print("=" * 80)
 
     lista_paises = []
     for pais in PAISES:
-        ruta = os.path.join(BASE_OUT_DIR, f"MELI_{pais}_Auditoria_Autocoding_Final.xlsx")
-        res = extraer_datos_excel_pais(ruta, pais)
-        if res:
-            lista_paises.append(res)
-        else:
-            # Buscar cualquier archivo alternativo
-            cands = glob.glob(os.path.join(BASE_OUT_DIR, f"*{pais}*.xlsx"))
-            if cands:
-                res = extraer_datos_excel_pais(cands[0], pais)
-                if res:
-                    lista_paises.append(res)
+        ruta = resolver_ultimo_excel_pais(pais)
+        if ruta:
+            semana_forzada = mapa_semanas.get(pais)
+            res = extraer_datos_excel_pais(ruta, pais, semana_forzada=semana_forzada)
+            if res:
+                lista_paises.append(res)
 
     if not lista_paises:
-        print("[AVISO] No se encontraron archivos Excel procesados para generar el dashboard.")
+        print("[AVISO] No se encontraron archivos para generar el reporte.")
         return None
 
-    # Render de tarjetas por país
-    cards_html = ""
-    detalles_html = ""
+    # Estilos compatibles con Outlook
+    f_family = "font-family: 'Segoe UI', Calibri, Arial, sans-serif;"
+    c_border = "border: 1px solid #D1D5DB;"
+    td_base = f"{f_family} font-size: 12px; color: #1F2937; padding: 7px 10px; {c_border}"
+    th_base = f"{f_family} font-size: 12px; font-weight: bold; color: #FFFFFF; background-color: #1F4E78; padding: 8px 10px; {c_border}"
+    sec_base = f"{f_family} font-size: 11px; font-weight: bold; color: #1F4E78; background-color: #EBF1F6; padding: 6px 10px; {c_border} text-transform: uppercase;"
 
+    # 1. Tabla Macro: cada país muestra su propia semana extraída
+    filas_macro = ""
     for item in lista_paises:
         p = item["pais"]
         k = item["kpis"]
+        sem = item["semana"]
+        cob_pct = k["cobertura_real"] * 100.0
 
-        cob_pct = k["cobertura_promedio"] * 100.0
-        color_cob = "#28a745" if cob_pct >= (UMBRAL_PAIS * 100 - 0.5) else "#dc3545"
-
-        cards_html += f"""
-        <div class="kpi-card" onclick="mostrarPais('{p}')">
-            <div class="kpi-header">
-                <span class="pais-badge">{p}</span>
-                <span class="meta-tag">Meta: {UMBRAL_PAIS*100:.2f}%</span>
-            </div>
-            <div class="kpi-body">
-                <div class="metric-group">
-                    <div class="metric-label">SKUs en Top 90%</div>
-                    <div class="metric-val text-primary">{k['top90_skus']:,}</div>
-                    <div class="metric-sub">de {k['universo_skus']:,} Universo Total</div>
-                </div>
-                <div class="metric-group">
-                    <div class="metric-label">Venta Total Mercado</div>
-                    <div class="metric-val text-dark">${k['venta_total']:,.2f}</div>
-                </div>
-                <div class="metric-group">
-                    <div class="metric-label">% Autocodificación Directa</div>
-                    <div class="metric-val text-success">{k['autocoding_pct']*100:.2f}%</div>
-                </div>
-            </div>
-            <div class="progress-bar-container">
-                <div class="progress-bar-fill" style="width: {min(cob_pct, 100):.1f}%; background-color: {color_cob};"></div>
-            </div>
-            <div class="progress-label">Cobertura Promedio: <strong>{cob_pct:.2f}%</strong></div>
-        </div>
+        filas_macro += f"""
+        <tr>
+            <td style="{td_base} text-align: center; font-weight: bold; background-color: #F9FAFB;">{p}</td>
+            <td style="{td_base} text-align: center; font-weight: bold; color: #1F4E78;">{sem}</td>
+            <td style="{td_base} text-align: right; font-weight: bold;">{k['top90_skus']:,}</td>
+            <td style="{td_base} text-align: right; color: #6B7280;">{k['universo_skus']:,}</td>
+            <td style="{td_base} text-align: right;">${k['venta_top90']:,.2f}</td>
+            <td style="{td_base} text-align: right; font-weight: bold; background-color: #E8F5E9; color: #2E7D32;">{k['autocoding_pct']*100:.2f}%</td>
+            <td style="{td_base} text-align: right; font-weight: bold;">{cob_pct:.2f}%</td>
+        </tr>
         """
 
-        # Tablas detalladas del país
-        filas_fases = "".join([
-            f"<tr><td>{f['fase']}</td><td class='text-right'>{f['skus']:,}</td><td class='text-right'>${f['venta']:,.2f}</td><td class='text-right font-bold'>{f['pct']*100:.2f}%</td></tr>"
-            for f in item["fases"]
-        ])
+    # 2. Desglose Unificado por País
+    tablas_desglose = ""
+    for item in lista_paises:
+        p = item["pais"]
+        sem = item["semana"]
 
-        def _get_badge_class(label):
-            l = label.upper()
-            if "AUTOCODING" == l: return "badge-green"
-            if "POSIBLE" in l: return "badge-blue"
-            if "MÁS DE UN SKU" in l: return "badge-yellow"
-            if "PHARMA" in l: return "badge-purple"
-            if "PERECEDEROS" in l: return "badge-gold"
-            if "(IN)" in l: return "badge-green"
-            if "(OUT)" in l: return "badge-orange"
-            if "SURGERY" in l: return "badge-blue"
-            if "NO MATCH" in l: return "badge-red"
-            return "badge-gray"
+        filas_auto = ""
+        for a in item["autocoding_90"]:
+            is_auto = a["label"].upper() == "AUTOCODING"
+            bg_cell = "background-color: #E8F5E9; color: #2E7D32; font-weight: bold;" if is_auto else ""
+            filas_auto += f"""
+            <tr>
+                <td style="{td_base} padding-left: 20px; {bg_cell}">{a['label']}</td>
+                <td style="{td_base} text-align: right; {bg_cell}">{a['skus']:,}</td>
+                <td style="{td_base} text-align: right; {bg_cell}">{a['pct']*100:.2f}%</td>
+            </tr>
+            """
 
-        filas_auto = "".join([
-            f"<tr><td><span class='badge {_get_badge_class(a['label'])}'>{a['label']}</span></td><td class='text-right'>{a['skus']:,}</td><td class='text-right font-bold'>{a['pct']*100:.2f}%</td></tr>"
-            for a in item["autocoding_90"]
-        ])
+        filas_seg = ""
+        for s in item["segmentos_90"]:
+            filas_seg += f"""
+            <tr>
+                <td style="{td_base} padding-left: 20px;">{s['label']}</td>
+                <td style="{td_base} text-align: right;">{s['skus']:,}</td>
+                <td style="{td_base} text-align: right; font-weight: bold;">{s['pct']*100:.2f}%</td>
+            </tr>
+            """
 
-        filas_seg = "".join([
-            f"<tr><td><span class='badge {_get_badge_class(s['label'])}'>{s['label']}</span></td><td class='text-right'>{s['skus']:,}</td><td class='text-right font-bold'>{s['pct']*100:.2f}%</td></tr>"
-            for s in item["segmentos_90"]
-        ])
+        filas_bnd = ""
+        for b in item["banded_90"]:
+            filas_bnd += f"""
+            <tr>
+                <td style="{td_base} padding-left: 20px;">{b['label']}</td>
+                <td style="{td_base} text-align: right;">{b['skus']:,}</td>
+                <td style="{td_base} text-align: right; font-weight: bold;">{b['pct']*100:.2f}%</td>
+            </tr>
+            """
 
-        filas_bnd = "".join([
-            f"<tr><td>{b['label']}</td><td class='text-right'>{b['skus']:,}</td><td class='text-right font-bold'>{b['pct']*100:.2f}%</td></tr>"
-            for b in item["banded_90"]
-        ])
-
-        detalles_html += f"""
-        <div id="detalle-{p}" class="pais-detalle-block">
-            <h2 class="detalle-title">Reporte Detallado: {p} <small class="text-muted">({item['archivo']})</small></h2>
+        tablas_desglose += f"""
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 25px; border-collapse: collapse; max-width: 680px;">
+            <tr>
+                <th colspan="3" style="{th_base} text-align: left; font-size: 13px;">
+                    DESGLOSE OPERATIVO: {p} ({sem})
+                </th>
+            </tr>
             
-            <div class="tables-grid">
-                <div class="table-card">
-                    <h3>Fases de Balanceo Cap-and-Trade</h3>
-                    <table class="styled-table">
-                        <thead><tr><th>Fase</th><th class="text-right">SKUs</th><th class="text-right">Venta</th><th class="text-right">% Venta</th></tr></thead>
-                        <tbody>{filas_fases}</tbody>
-                    </table>
-                </div>
+            <!-- SECCIÓN 1: AUTOCODING -->
+            <tr><td colspan="3" style="{sec_base}">1. Estatus de Autocodificación (Top 90%)</td></tr>
+            <tr style="background-color: #F9FAFB;">
+                <td style="{td_base} font-weight: bold; width: 60%;">Concepto</td>
+                <td style="{td_base} text-align: right; font-weight: bold; width: 20%;">SKUs</td>
+                <td style="{td_base} text-align: right; font-weight: bold; width: 20%;">% Top 90</td>
+            </tr>
+            {filas_auto}
 
-                <div class="table-card">
-                    <h3>Autocodificación (Top 90%)</h3>
-                    <table class="styled-table">
-                        <thead><tr><th>Estatus</th><th class="text-right">SKUs</th><th class="text-right">% Top 90</th></tr></thead>
-                        <tbody>{filas_auto}</tbody>
-                    </table>
+            <!-- SECCIÓN 2: SEGMENTOS -->
+            <tr><td colspan="3" style="{sec_base}">2. Segmentación / Interpretación (Top 90%)</td></tr>
+            <tr style="background-color: #F9FAFB;">
+                <td style="{td_base} font-weight: bold;">Segmento</td>
+                <td style="{td_base} text-align: right; font-weight: bold;">SKUs</td>
+                <td style="{td_base} text-align: right; font-weight: bold;">% Top 90</td>
+            </tr>
+            {filas_seg}
 
-                    <h3 style="margin-top: 25px;">Detección de Empaque / Banded Pack</h3>
-                    <table class="styled-table">
-                        <thead><tr><th>Empaque</th><th class="text-right">SKUs</th><th class="text-right">% Top 90</th></tr></thead>
-                        <tbody>{filas_bnd}</tbody>
-                    </table>
-                </div>
-
-                <div class="table-card" style="grid-column: span 2;">
-                    <h3>Segmentación e Interpretación (Top 90%)</h3>
-                    <table class="styled-table">
-                        <thead><tr><th>Segmento</th><th class="text-right">SKUs</th><th class="text-right">% Top 90</th></tr></thead>
-                        <tbody>{filas_seg}</tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
+            <!-- SECCIÓN 3: EMPAQUE -->
+            <tr><td colspan="3" style="{sec_base}">3. Detección de Empaque (Top 90%)</td></tr>
+            <tr style="background-color: #F9FAFB;">
+                <td style="{td_base} font-weight: bold;">Tipo Empaque</td>
+                <td style="{td_base} text-align: right; font-weight: bold;">SKUs</td>
+                <td style="{td_base} text-align: right; font-weight: bold;">% Top 90</td>
+            </tr>
+            {filas_bnd}
+        </table>
         """
 
-    primer_pais = lista_paises[0]["pais"]
+    # Identificar semanas únicas presentes en los datos
+    semanas_detectadas = sorted(list({item["semana"] for item in lista_paises if item["semana"] != "S/D"}))
+    tag_header = ", ".join(semanas_detectadas) if semanas_detectadas else "Semana Activa"
 
-    html_template = f"""<!DOCTYPE html>
-<html lang="es">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ACV 90% Executive Dashboard</title>
-    <style>
-        :root {{
-            --primary: #1B365D;
-            --secondary: #2F5597;
-            --bg: #F4F6F9;
-            --card-bg: #FFFFFF;
-            --border: #E0E4E8;
-            --text: #212529;
-            --text-muted: #6C757D;
-        }}
-        * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }}
-        body {{ background-color: var(--bg); color: var(--text); padding: 25px; }}
-        .header {{ margin-bottom: 25px; display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid var(--border); padding-bottom: 15px; }}
-        .header h1 {{ font-size: 24px; color: var(--primary); font-weight: 700; }}
-        .header .subtitle {{ font-size: 14px; color: var(--text-muted); margin-top: 4px; }}
-        
-        /* Grid de KPIs */
-        .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; margin-bottom: 30px; }}
-        .kpi-card {{ background: var(--card-bg); border-radius: 8px; border: 1px solid var(--border); padding: 18px; box-shadow: 0 2px 4px rgba(0,0,0,0.04); cursor: pointer; transition: transform 0.15s, border-color 0.15s; }}
-        .kpi-card:hover {{ transform: translateY(-3px); border-color: var(--secondary); }}
-        .kpi-card.active {{ border: 2px solid var(--primary); background: #FCFDFF; }}
-        .kpi-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }}
-        .pais-badge {{ font-size: 16px; font-weight: 800; color: white; background: var(--primary); padding: 4px 10px; border-radius: 4px; }}
-        .meta-tag {{ font-size: 12px; font-weight: 600; color: var(--text-muted); }}
-        .metric-group {{ margin-bottom: 10px; }}
-        .metric-label {{ font-size: 11px; text-transform: uppercase; color: var(--text-muted); font-weight: 600; letter-spacing: 0.5px; }}
-        .metric-val {{ font-size: 20px; font-weight: 700; margin-top: 2px; }}
-        .metric-sub {{ font-size: 11px; color: var(--text-muted); }}
-        
-        .progress-bar-container {{ height: 8px; background: #E9ECEF; border-radius: 4px; overflow: hidden; margin-top: 12px; }}
-        .progress-bar-fill {{ height: 100%; border-radius: 4px; }}
-        .progress-label {{ font-size: 12px; margin-top: 6px; text-align: right; color: var(--text-muted); }}
-
-        /* Bloques de Detalle */
-        .pais-detalle-block {{ display: none; background: var(--card-bg); border-radius: 8px; border: 1px solid var(--border); padding: 25px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }}
-        .pais-detalle-block.active {{ display: block; }}
-        .detalle-title {{ font-size: 20px; color: var(--primary); margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
-        
-        .tables-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 25px; }}
-        .table-card h3 {{ font-size: 14px; font-weight: 700; margin-bottom: 10px; color: var(--secondary); }}
-        
-        /* Tablas */
-        .styled-table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
-        .styled-table th {{ background: #F8F9FA; border-bottom: 2px solid var(--border); padding: 8px 10px; text-align: left; font-weight: 600; color: var(--text-muted); }}
-        .styled-table td {{ padding: 8px 10px; border-bottom: 1px solid #EDF0F2; }}
-        .styled-table tr:hover {{ background-color: #F8FAFC; }}
-        
-        /* Colores y Badges idénticos a los Excels */
-        .badge {{ display: inline-block; padding: 2px 8px; border-radius: 3px; font-size: 11px; font-weight: 600; }}
-        .badge-green {{ background-color: #C6EFCE; color: #006100; }}
-        .badge-blue {{ background-color: #DDEBF7; color: #1F4E78; }}
-        .badge-yellow {{ background-color: #FFF2CC; color: #7F6000; }}
-        .badge-orange {{ background-color: #FCE4D6; color: #C65911; }}
-        .badge-purple {{ background-color: #E1D5E7; color: #371435; }}
-        .badge-gold {{ background-color: #FFF2CC; color: #7F6000; }}
-        .badge-red {{ background-color: #F8CECC; color: #B85450; }}
-        .badge-gray {{ background-color: #F2F2F2; color: #595959; }}
-        
-        .text-right {{ text-align: right; }}
-        .text-primary {{ color: var(--primary); }}
-        .text-success {{ color: #28a745; }}
-        .text-dark {{ color: #212529; }}
-        .font-bold {{ font-weight: 700; }}
-    </style>
-</head>
-<body>
-    <div class="header">
-        <div>
-            <h1>Dashboard Ejecutivo: Auditoría ACV 90% (Cap-and-Trade)</h1>
-            <div class="subtitle">Generado el {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Archivos auditados en <code>{BASE_OUT_DIR}/</code></div>
+    cuerpo = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="margin: 0; padding: 20px; background-color: #FFFFFF; {f_family}">
+    
+    <div style="max-width: 680px; margin-bottom: 15px; border-bottom: 2px solid #1F4E78; padding-bottom: 8px;">
+        <div style="font-size: 18px; font-weight: bold; color: #1F4E78;">Reporte Semanal: Balanceo ACV 90.99%</div>
+        <div style="font-size: 11px; color: #6B7280; margin-top: 2px;">
+            Ejecución correspondiente a: <strong>{tag_header}</strong> | Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}
         </div>
     </div>
 
-    <!-- KPI CARDS POR PAÍS -->
-    <div class="kpi-grid">
-        {cards_html}
+    <!-- 1. RESUMEN MACRO -->
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse: collapse; max-width: 680px;">
+        <thead>
+            <tr>
+                <th style="{th_base}">País</th>
+                <th style="{th_base}">Semana</th>
+                <th style="{th_base} text-align: right;">SKUs 90%</th>
+                <th style="{th_base} text-align: right;">SKUs Totales</th>
+                <th style="{th_base} text-align: right;">Venta 90%</th>
+                <th style="{th_base} text-align: right;">% Autocoding</th>
+                <th style="{th_base} text-align: right;">Cobertura</th>
+            </tr>
+        </thead>
+        <tbody>
+            {filas_macro}
+        </tbody>
+    </table>
+
+    <!-- 2. DESGLOSES UNIFICADOS -->
+    {tablas_desglose}
+
+    <div style="font-size: 10px; color: #9CA3AF; margin-top: 25px; max-width: 680px; border-top: 1px solid #E5E7EB; padding-top: 6px;">
+        Procesamiento automático DuckDB Cap-and-Trade. Archivos Excel completos disponibles en <code>{BASE_OUT_DIR}/</code>.
     </div>
-
-    <!-- DETALLES DE TABLAS POR PAÍS -->
-    {detalles_html}
-
-    <script>
-        function mostrarPais(pais) {{
-            document.querySelectorAll('.kpi-card').forEach(c => c.classList.remove('active'));
-            document.querySelectorAll('.pais-detalle-block').forEach(d => d.classList.remove('active'));
-            
-            const elCard = Array.from(document.querySelectorAll('.kpi-card')).find(c => c.innerText.includes(pais));
-            if (elCard) elCard.classList.add('active');
-            
-            const elDetalle = document.getElementById('detalle-' + pais);
-            if (elDetalle) elDetalle.classList.add('active');
-        }}
-        // Activar el primer país por defecto
-        mostrarPais('{primer_pais}');
-    </script>
 </body>
 </html>
 """
 
-    out_html = os.path.join(BASE_OUT_DIR, "Dashboard_Resumen_ACV_90.html")
+    sufijo_archivo = "_".join(semanas_detectadas) if semanas_detectadas else "Semanal"
+    out_html = os.path.join(BASE_OUT_DIR, f"Dashboard_Resumen_ACV_90_{sufijo_archivo}.html")
     with open(out_html, "w", encoding="utf-8") as f:
-        f.write(html_template)
+        f.write(cuerpo)
 
-    print(f"-> [ÉXITO] Dashboard HTML generado en: {os.path.abspath(out_html)}")
+    print(f"-> [OK] HTML generado exitosamente en: {os.path.abspath(out_html)}")
     return out_html
 
 
