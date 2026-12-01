@@ -3,7 +3,7 @@
 import os
 
 # 1. Territorios a procesar en serie (ej. ["BRA", "COL", "MEX", "PER", "URY", "ARG", "CHI"])
-PAISES = ["PER","URY"]
+PAISES = ["BRA"]
 
 # 2. Rutas de salida y plantilla base de entrada
 BASE_OUT_DIR = "PONDERACION_SALIDA"
@@ -27,7 +27,11 @@ MAPA_ISO = {
 # 6. Conexión Oracle (Extracción RAW DATA de Transacciones)
 ENABLE_ORACLE = True       # Si es False, permite procesar con parquets locales existentes
 SOLO_ULTIMA_SEMANA = True  # True: extrae solo la última semana meta | False: proceso incremental completo
-TOTAL_SEMANAS_META = 93
+TOTAL_SEMANAS_META = 98
+#Selector de rango semanal para extracción incremental (solo si SOLO_ULTIMA_SEMANA=False)
+USAR_RANGO_SEMANAS = False
+SEMANA_INICIO = 87
+SEMANA_FIN = 98
 
 ORACLE_USER = "SIRVALREAD_BR"
 ORACLE_PASSWORD = "rKm6DG2h"
