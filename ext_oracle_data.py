@@ -55,8 +55,10 @@ COLS_ENRIQUECIDAS = [
     "AC_CREFDESCRIPTION",
     "AC_CREFDEPTCODE",
     "AC_CREFDEPTDESCRIPTION",
+    "EAN_FROM_MELI",
     "PC",
     "CATEGORIA",
+    "ITEM_TYPE",
 ]
 
 
@@ -108,7 +110,8 @@ def _consultar_semana_base(cur, esquema: str, cadena: str, batch: str, per: int)
                 B.NC_PERIODID                 AS PERIODOS,
                 MAX(B.AC_CREFDESCRIPTION)     AS AC_CREFDESCRIPTION,
                 MAX(B.AC_CREFDEPTCODE)        AS AC_CREFDEPTCODE,
-                MAX(B.AC_CREFDEPTDESCRIPTION) AS AC_CREFDEPTDESCRIPTION
+                MAX(B.AC_CREFDEPTDESCRIPTION) AS AC_CREFDEPTDESCRIPTION,
+                MAX(B.AC_DECODERING_CODE)     AS EAN_FROM_MELI
             FROM {esquema}.BUFFERDETAIL B
             WHERE B.AC_LBATCHID = '{batch}'
               AND B.NC_PERIODID = {per}
@@ -117,7 +120,8 @@ def _consultar_semana_base(cur, esquema: str, cadena: str, batch: str, per: int)
         SELECT
             r.PERIODOS, r.CB_RAW, r.SEQ, r.TYPE_CB, r.ID_CADENA,
             r.UNIDADES, r.VTS_VALOR, r.TRANSACCIONES, r.NANKEY_ORIGINAL,
-            b.AC_CREFDESCRIPTION, b.AC_CREFDEPTCODE, b.AC_CREFDEPTDESCRIPTION
+            b.AC_CREFDESCRIPTION, b.AC_CREFDEPTCODE, b.AC_CREFDEPTDESCRIPTION,
+            b.EAN_FROM_MELI
         FROM raw_sem r
         INNER JOIN buf_sem b
             ON r.CB_TRIM = b.CB_TRIM
@@ -285,7 +289,7 @@ def _enriquecer_chars(cur, esquema: str, pais: str, df: pd.DataFrame) -> pd.Data
 def _tiene_esquema_enriquecido(con, ruta_parquet: str) -> bool:
     try:
         cols = {r[0].upper() for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{ruta_parquet}')").fetchall()}
-        return {"AC_CREFDESCRIPTION", "PC", "CATEGORIA", "NANKEY_ORIGINAL"}.issubset(cols)
+        return {"AC_CREFDESCRIPTION", "EAN_FROM_MELI", "PC", "CATEGORIA", "ITEM_TYPE", "NANKEY_ORIGINAL"}.issubset(cols)
     except Exception:
         return False
 
@@ -440,8 +444,14 @@ def extraer_datos_oracle(
                 CAST(AC_CREFDESCRIPTION AS VARCHAR) AS AC_CREFDESCRIPTION,
                 CAST(AC_CREFDEPTCODE AS VARCHAR) AS AC_CREFDEPTCODE,
                 CAST(AC_CREFDEPTDESCRIPTION AS VARCHAR) AS AC_CREFDEPTDESCRIPTION,
+                NULLIF(TRIM(CAST(EAN_FROM_MELI AS VARCHAR)), '') AS EAN_FROM_MELI,
                 CAST(PC AS VARCHAR) AS PC,
-                CAST(CATEGORIA AS VARCHAR) AS CATEGORIA
+                CAST(CATEGORIA AS VARCHAR) AS CATEGORIA,
+                CASE
+                    WHEN REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^[0-9]+')
+                        THEN 'Standard'
+                    ELSE 'Consolidated'
+                END AS ITEM_TYPE
             FROM df_new_t;
         """)
         con.unregister("df_new_t")

@@ -135,9 +135,6 @@ def ejecutar_fase_1():
         print("[AVISO] Opción no reconocida. Usando modo 1.")
         modo = "1"
 
-    bypass_g1 = _pedir_si_no("¿Permitir bypass de Gate 1 si quedan NANKEY = -1?", default_no=True)
-    exportar_csv = _pedir_si_no("¿Exportar también CSV del Nuevo RR29 para Sam?", default_no=False)
-
     resumen = []
     t0 = time.time()
 
@@ -169,8 +166,6 @@ def ejecutar_fase_1():
             pais=pais,
             period_id=pid,
             ruta_wknew=ruta_pq,
-            permitir_bypass_gate1=bypass_g1,
-            exportar_csv_sam=exportar_csv,
         )
         resumen.append((pais, estatus, f"W{periodo_a_semana(pid)} (P{pid})"))
 

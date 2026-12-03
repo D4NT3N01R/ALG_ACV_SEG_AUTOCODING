@@ -15,8 +15,14 @@ import time
 import duckdb
 import xlsxwriter
 from python_calamine import CalamineWorkbook
+from difflib import SequenceMatcher
+from datetime import datetime
 
-from config import periodo_a_semana
+UMBRAL_SIMILITUD_GATE2 = 0.90  # >= 90% se considera variación menor del mismo producto
+
+
+
+from config import periodo_a_semana, DIR_GATES_REPORTES, MAPA_PAIS_COMPLETO
 from state_manager import (
     obtener_referencia_90_anterior,
     obtener_wkold_para_comparar,
@@ -24,6 +30,8 @@ from state_manager import (
     ruta_nuevo_rr29,
     ruta_reporte_gate,
 )
+def _similitud_desc(a: str, b: str) -> float:
+    return SequenceMatcher(None, a or "", b or "").ratio()
 
 # Expresión DuckDB para llave canónica de SKU (match entre 13 dígitos, sin ceros y prefijos MLx)
 EXPR_KEY_SKU = (
@@ -110,12 +118,13 @@ def _exportar_excel_gate2(con, out_xlsx: str, pais: str, p_old: int, p_new: int)
     f_red = wb.add_format({"bg_color": "#F8CECC", "font_color": "#9C0006", "bold": True, "border": 1})
     f_txt = wb.add_format({"border": 1})
     f_num = wb.add_format({"num_format": "$#,##0.00", "border": 1})
+    f_pct = wb.add_format({"num_format": "0.0%", "border": 1, "align": "right"})
 
     headers = [
         "SKU_UPC", "CB_RAW", "EN_90_90_ANTERIOR", "TIPO_ANOMALIA",
         "NANKEY_WKOLD", "NANKEY_WKNEW",
         "DESCRIPCION_WKOLD", "DESCRIPCION_WKNEW",
-        "VENTA_WKOLD", "VENTA_WKNEW",
+        "SIMILITUD_DESC", "VENTA_WKOLD", "VENTA_WKNEW",
     ]
 
     def _volcar(nombre_hoja: str, query_sql: str, tab_color: str):
@@ -129,7 +138,9 @@ def _exportar_excel_gate2(con, out_xlsx: str, pais: str, p_old: int, p_new: int)
             for c_i, val in enumerate(row):
                 if c_i == 2 and val == "SI":
                     fmt = f_red
-                elif c_i in (8, 9):
+                elif c_i == 8:
+                    fmt = f_pct
+                elif c_i in (9, 10):
                     fmt = f_num
                 else:
                     fmt = f_txt
@@ -138,7 +149,8 @@ def _exportar_excel_gate2(con, out_xlsx: str, pais: str, p_old: int, p_new: int)
         ws.set_column("C:D", 24)
         ws.set_column("E:F", 16)
         ws.set_column("G:H", 46)
-        ws.set_column("I:J", 16)
+        ws.set_column("I:I", 14)
+        ws.set_column("J:K", 16)
         return len(filas)
 
     _volcar(
@@ -153,17 +165,55 @@ def _exportar_excel_gate2(con, out_xlsx: str, pais: str, p_old: int, p_new: int)
     )
     wb.close()
 
+def _actualizar_acumulado_gate2(con, pais: str, p_old: int, p_new: int) -> str:
+    """Agrega las anomalías de la semana al CSV acumulado del país (sin duplicar si se re-corre el mismo periodo)."""
+    ruta_acum = os.path.join(DIR_GATES_REPORTES, pais, f"GATE2_ACUMULADO_ANOMALIAS_{pais}.csv")
+    os.makedirs(os.path.dirname(ruta_acum), exist_ok=True)
+    acum_sql = ruta_acum.replace("\\", "/")
+
+    sem_old = f"W{periodo_a_semana(p_old)}"
+    sem_new = f"W{periodo_a_semana(p_new)}"
+    fecha_hoy = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    con.execute(f"""
+        CREATE OR REPLACE TABLE acum_semana_actual AS
+        SELECT
+            '{pais}' AS PAIS,
+            '{sem_old}' AS SEMANA_OLD,
+            '{sem_new}' AS SEMANA_NEW,
+            {int(p_new)} AS PERIOD_NEW,
+            '{fecha_hoy}' AS FECHA_EJECUCION,
+            *
+        FROM anomalias_gate2;
+    """)
+
+    if os.path.exists(ruta_acum):
+        con.execute(f"""
+            CREATE OR REPLACE TABLE acum_final AS
+            SELECT * FROM read_csv_auto('{acum_sql}', all_varchar=true, header=true)
+            WHERE TRY_CAST(PERIOD_NEW AS BIGINT) != {int(p_new)}
+            UNION ALL BY NAME
+            SELECT * FROM acum_semana_actual;
+        """)
+    else:
+        con.execute("CREATE OR REPLACE TABLE acum_final AS SELECT * FROM acum_semana_actual;")
+
+    con.execute(f"""
+        COPY (
+            SELECT * FROM acum_final
+            ORDER BY TRY_CAST(PERIOD_NEW AS BIGINT) DESC, EN_90_90_ANTERIOR DESC, TRY_CAST(VENTA_WKNEW AS DOUBLE) DESC
+        ) TO '{acum_sql}' (HEADER, DELIMITER ',');
+    """)
+    return ruta_acum
 
 def ejecutar_gates_fase1(
     pais: str,
     period_id: int,
     ruta_wknew: str,
-    permitir_bypass_gate1: bool = False,
-    exportar_csv_sam: bool = True,
 ) -> tuple:
     """
-    Ejecuta Gate 1 y Gate 2 en secuencia.
-    Retorna: (aprobado: bool, estatus: str, resumen: dict)
+    Ejecuta Gate 1 (estricto sin bypass) y Gate 2 (NANKEY o Descripción con similitud < 90%).
+    Si ambos pasan: exporta el Nuevo RR29 únicamente en CSV.
     """
     t0 = time.time()
     pais = pais.strip().upper()
@@ -176,9 +226,10 @@ def ejecutar_gates_fase1(
 
     con = duckdb.connect()
     con.execute("PRAGMA threads = 8;")
+    con.create_function("similitud_desc", _similitud_desc, ["VARCHAR", "VARCHAR"], "DOUBLE")
 
     # =========================================================================
-    # GATE 1: ¿Existen NANKEY = -1 tras rescate XCODES?
+    # GATE 1: Estricto (si quedan NANKEY = -1 tras XCODES, se exportan y detiene)
     # =========================================================================
     res_g1 = con.execute(f"""
         SELECT COUNT(*), COALESCE(ROUND(SUM(VTS_VALOR), 2), 0.0)
@@ -199,30 +250,27 @@ def ejecutar_gates_fase1(
             ) TO '{rep_g1_sql}' (HEADER, DELIMITER ',');
         """)
 
-        if not permitir_bypass_gate1:
-            print(f"[GATE 1 - STAND BY] Se detectaron {n_neg1:,} filas aún en NANKEY = -1 (${vta_neg1:,.2f}).")
-            print(f"  -> Evidencia para OGRDS/Ángel: {os.path.abspath(ruta_rep_g1)}")
-            print("  -> Flujo detenido en STAND BY hasta corrección en OGRDS.", flush=True)
-            registrar_fase1(
-                pais=pais,
-                period_id=period_id,
-                ruta_parquet=ruta_wknew,
-                estatus="STAND_BY_GATE1",
-                detalle_gate=f"{n_neg1} filas en -1 (${vta_neg1:,.2f}) | {ruta_rep_g1}",
-            )
-            con.close()
-            return False, "STAND_BY_GATE1", {
-                "neg1_count": n_neg1,
-                "neg1_venta": vta_neg1,
-                "reporte_gate1": ruta_rep_g1,
-            }
-        else:
-            print(f"[GATE 1 - BYPASS ACTIVO] {n_neg1:,} filas en -1 exportadas a '{ruta_rep_g1}'. Continuando a Gate 2...", flush=True)
-    else:
-        print("[GATE 1 - OK] 0 filas con NANKEY = -1.", flush=True)
+        print(f"[GATE 1 - STAND BY] {n_neg1:,} filas aún en NANKEY = -1 (${vta_neg1:,.2f}).")
+        print(f"  -> Evidencia para chequeo: {os.path.abspath(ruta_rep_g1)}")
+        print("  -> Flujo detenido en STAND BY hasta corrección en OGRDS.", flush=True)
+        registrar_fase1(
+            pais=pais,
+            period_id=period_id,
+            ruta_parquet=ruta_wknew,
+            estatus="STAND_BY_GATE1",
+            detalle_gate=f"{n_neg1} filas en -1 (${vta_neg1:,.2f}) | {ruta_rep_g1}",
+        )
+        con.close()
+        return False, "STAND_BY_GATE1", {
+            "neg1_count": n_neg1,
+            "neg1_venta": vta_neg1,
+            "reporte_gate1": ruta_rep_g1,
+        }
+
+    print("[GATE 1 - OK] 0 filas con NANKEY = -1.", flush=True)
 
     # =========================================================================
-    # GATE 2: Comparación WKOLD vs WKNEW (SKU -> NANKEY / Descripción) + 90/90
+    # GATE 2: WKOLD vs WKNEW (NANKEY distinto o Descripción con similitud < 90%)
     # =========================================================================
     wkold_info = obtener_wkold_para_comparar(pais, period_id)
     n_var_tot, n_var_90 = 0, 0
@@ -234,12 +282,11 @@ def ejecutar_gates_fase1(
         p_old = int(wkold_info["period_id"])
         sem_old = periodo_a_semana(p_old)
         wkold_sql = wkold_info["ruta_parquet"].replace("\\", "/")
-        print(f"-> [GATE 2] Comparando WKOLD W{sem_old} (P{p_old}) vs WKNEW W{sem_new} (P{period_id})...", flush=True)
+        print(f"-> [GATE 2] Comparando WKOLD W{sem_old} (P{p_old}) vs WKNEW W{sem_new} (P{period_id}) [Umbral desc >= {UMBRAL_SIMILITUD_GATE2*100:.0f}%]...", flush=True)
 
         expr_k = EXPR_KEY_SKU.format(col="UPC")
         expr_d = EXPR_NORM_DESC.format(col="AC_CREFDESCRIPTION")
 
-        # Colapsar cada semana a 1 fila por SKU (tomando mayor venta si hubiera 2 sufijos)
         con.execute(f"""
             CREATE OR REPLACE TABLE wk_old_sku AS
             SELECT * EXCLUDE (rn) FROM (
@@ -270,41 +317,57 @@ def ejecutar_gates_fase1(
             ) WHERE rn = 1;
         """)
 
-        # Detectar SKUs comunes con variación en NANKEY o Descripción normalizada
-        con.execute("""
+        # Solo evaluamos similitud en pares donde el texto cambió; cambios >= 90% se descartan como ruido
+        con.execute(f"""
             CREATE OR REPLACE TABLE vars_raw AS
+            WITH difs AS (
+                SELECT
+                    n.KEY_SKU,
+                    n.UPC AS SKU_UPC,
+                    n.CB_RAW,
+                    o.NANKEY AS NANKEY_WKOLD,
+                    n.NANKEY AS NANKEY_WKNEW,
+                    o.DESC_RAW AS DESCRIPCION_WKOLD,
+                    n.DESC_RAW AS DESCRIPCION_WKNEW,
+                    CASE
+                        WHEN o.DESC_NORM = n.DESC_NORM THEN 1.0
+                        ELSE ROUND(similitud_desc(o.DESC_NORM, n.DESC_NORM), 4)
+                    END AS SIMILITUD_DESC,
+                    ROUND(o.VENTA_SKU, 2) AS VENTA_WKOLD,
+                    ROUND(n.VENTA_SKU, 2) AS VENTA_WKNEW
+                FROM wk_new_sku n
+                INNER JOIN wk_old_sku o ON n.KEY_SKU = o.KEY_SKU
+                WHERE o.NANKEY != n.NANKEY
+                   OR o.DESC_NORM != n.DESC_NORM
+            )
             SELECT
-                n.KEY_SKU,
-                n.UPC AS SKU_UPC,
-                n.CB_RAW,
+                KEY_SKU, SKU_UPC, CB_RAW,
                 CASE
-                    WHEN o.NANKEY != n.NANKEY AND o.DESC_NORM != n.DESC_NORM THEN 'CAMBIO NANKEY + DESCRIPCION'
-                    WHEN o.NANKEY != n.NANKEY THEN 'CAMBIO NANKEY'
+                    WHEN NANKEY_WKOLD != NANKEY_WKNEW AND SIMILITUD_DESC < {UMBRAL_SIMILITUD_GATE2}
+                        THEN 'CAMBIO NANKEY + DESCRIPCION'
+                    WHEN NANKEY_WKOLD != NANKEY_WKNEW
+                        THEN 'CAMBIO NANKEY'
                     ELSE 'CAMBIO DESCRIPCION'
                 END AS TIPO_ANOMALIA,
-                o.NANKEY AS NANKEY_WKOLD,
-                n.NANKEY AS NANKEY_WKNEW,
-                o.DESC_RAW AS DESCRIPCION_WKOLD,
-                n.DESC_RAW AS DESCRIPCION_WKNEW,
-                ROUND(o.VENTA_SKU, 2) AS VENTA_WKOLD,
-                ROUND(n.VENTA_SKU, 2) AS VENTA_WKNEW
-            FROM wk_new_sku n
-            INNER JOIN wk_old_sku o ON n.KEY_SKU = o.KEY_SKU
-            WHERE o.NANKEY != n.NANKEY
-               OR o.DESC_NORM != n.DESC_NORM;
+                NANKEY_WKOLD, NANKEY_WKNEW,
+                DESCRIPCION_WKOLD, DESCRIPCION_WKNEW,
+                SIMILITUD_DESC, VENTA_WKOLD, VENTA_WKNEW
+            FROM difs
+            WHERE NANKEY_WKOLD != NANKEY_WKNEW
+               OR SIMILITUD_DESC < {UMBRAL_SIMILITUD_GATE2};
         """)
 
         n_var_tot = con.execute("SELECT COUNT(*) FROM vars_raw").fetchone()[0]
 
         if n_var_tot == 0:
-            print("[GATE 2 - OK] 0 variaciones en NANKEY ni Descripción respecto a WKOLD.", flush=True)
+            print("[GATE 2 - OK] 0 anomalías reales en NANKEY ni Descripción (< 90% similitud).", flush=True)
         else:
             tipo_90, ruta_90 = obtener_referencia_90_anterior(pais, period_actual=period_id)
             if not tipo_90:
-                print(f"[GATE 2 - AVISO] {n_var_tot:,} variaciones detectadas, pero no hay archivo 90/90 previo para cruzar. Aprobando con alerta.", flush=True)
+                print(f"[GATE 2 - AVISO] {n_var_tot:,} anomalías detectadas, pero no hay archivo 90/90 previo para cruzar. Aprobando con alerta.", flush=True)
             else:
                 n_ref90 = _cargar_90_anterior(con, tipo_90, ruta_90)
-                print(f"  -> {n_var_tot:,} variaciones detectadas. Cruzando contra 90/90 previo ({tipo_90}: {n_ref90:,} SKUs)...", flush=True)
+                print(f"  -> {n_var_tot:,} anomalías reales detectadas. Cruzando contra 90/90 previo ({tipo_90}: {n_ref90:,} SKUs)...", flush=True)
 
                 con.execute("""
                     CREATE OR REPLACE TABLE anomalias_gate2 AS
@@ -317,6 +380,7 @@ def ejecutar_gates_fase1(
                         v.NANKEY_WKNEW,
                         v.DESCRIPCION_WKOLD,
                         v.DESCRIPCION_WKNEW,
+                        v.SIMILITUD_DESC,
                         v.VENTA_WKOLD,
                         v.VENTA_WKNEW
                     FROM vars_raw v
@@ -329,41 +393,49 @@ def ejecutar_gates_fase1(
 
                 ruta_rep_g2 = ruta_reporte_gate(pais, period_id, "GATE2_ANOMALIAS_WK", ext="xlsx")
                 _exportar_excel_gate2(con, ruta_rep_g2, pais, p_old, period_id)
+                ruta_acum_g2 = _actualizar_acumulado_gate2(con, pais, p_old, period_id)
 
                 if n_var_90 > 0:
-                    print(f"[GATE 2 - STAND BY] ¡BLOQUEO! {n_var_90:,} de {n_var_tot:,} SKUs con anomalía pertenecen al 90/90 anterior.")
-                    print(f"  -> Reporte de diagnóstico: {os.path.abspath(ruta_rep_g2)}")
-                    print("  -> Flujo detenido en STAND BY hasta revisión/corrección.", flush=True)
-                    registrar_fase1(
-                        pais=pais,
-                        period_id=period_id,
-                        ruta_parquet=ruta_wknew,
-                        estatus="STAND_BY_GATE2",
-                        detalle_gate=f"{n_var_90} anomalías en 90/90 (de {n_var_tot} totales) | {ruta_rep_g2}",
-                    )
-                    con.close()
-                    return False, "STAND_BY_GATE2", {
-                        "var_totales": n_var_tot,
-                        "var_en_90": n_var_90,
-                        "reporte_gate2": ruta_rep_g2,
-                    }
+                    print(f"[GATE 2 - ALERTA NO BLOQUEANTE] {n_var_90:,} de {n_var_tot:,} SKUs con anomalía pertenecen al 90/90 anterior.")
+                    print(f"  -> Reporte semanal  : {os.path.abspath(ruta_rep_g2)}")
+                    print(f"  -> Acumulado país   : {os.path.abspath(ruta_acum_g2)}")
+                    print("  -> El flujo continúa para generar el Nuevo RR29.", flush=True)
                 else:
-                    print(f"[GATE 2 - OK] {n_var_tot:,} variaciones detectadas pero 0 pertenecen al 90/90 previo.")
-                    print(f"  -> Log informativo guardado en: {os.path.abspath(ruta_rep_g2)}", flush=True)
-
+                    print(f"[GATE 2 - OK] {n_var_tot:,} anomalías detectadas pero 0 pertenecen al 90/90 previo.")
+                    print(f"  -> Reporte semanal  : {os.path.abspath(ruta_rep_g2)}")
+                    print(f"  -> Acumulado país   : {os.path.abspath(ruta_acum_g2)}", flush=True)
     # =========================================================================
-    # EXPORTACIÓN DEL NUEVO RR29 (APROBADO PARA SAM -> EDWIN)
+    # EXPORTACIÓN DEL NUEVO RR29 (ÚNICAMENTE CSV CON ENCABEZADOS RR29)
     # =========================================================================
-    out_rr29_pq = ruta_nuevo_rr29(pais, period_id, ext="parquet")
-    out_pq_sql = out_rr29_pq.replace("\\", "/")
-    con.execute(f"COPY (SELECT * FROM read_parquet('{wknew_sql}')) TO '{out_pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);")
+    iso2 = MAPA_PAIS_COMPLETO.get(pais, {}).get("iso2", pais[:2])
+    mapa_nombre_pais = {
+        "AR": "ARGENTINA", "BR": "BRAZIL", "CL": "CHILE",
+        "CO": "COLOMBIA", "MX": "MEXICO", "PE": "PERU", "UY": "URUGUAY",
+    }
+    country_rr29 = mapa_nombre_pais.get(iso2, pais)
+    proc_grp_desc = f"MELI 1P 3P ({iso2})"
 
-    out_rr29_csv = None
-    if exportar_csv_sam:
-        out_rr29_csv = ruta_nuevo_rr29(pais, period_id, ext="csv")
-        out_csv_sql = out_rr29_csv.replace("\\", "/")
-        con.execute(f"COPY (SELECT * FROM read_parquet('{wknew_sql}')) TO '{out_csv_sql}' (HEADER, DELIMITER ',');")
-
+    out_rr29_csv = ruta_nuevo_rr29(pais, period_id, ext="csv")
+    out_csv_sql = out_rr29_csv.replace("\\", "/")
+    con.execute(f"""
+        COPY (
+            SELECT
+                UPC                                         AS "External Code",
+                NANKEY                                      AS "NAN Key",
+                '{country_rr29}'                            AS "Country",
+                COALESCE(ID_CADENA, '')                     AS "Processing Group Code",
+                '{proc_grp_desc}'                           AS "Processing Group Description",
+                COALESCE(PC, '')                            AS "PC/LPC",
+                COALESCE(AC_CREFDESCRIPTION, '')            AS "Best External Description",
+                COALESCE(AC_CREFDEPTCODE, '')               AS "Department Code",
+                COALESCE(AC_CREFDEPTDESCRIPTION, '')        AS "Department Description",
+                ''                                          AS "Supplier Description",
+                ROUND(VTS_VALOR / NULLIF(UNIDADES, 0), 2)   AS "Price",
+                COALESCE(EAN_FROM_MELI, '')                 AS "Predicted Barcode",
+                ITEM_TYPE                                   AS "Item Type"
+            FROM read_parquet('{wknew_sql}')
+        ) TO '{out_csv_sql}' (HEADER, DELIMITER ',');
+    """)
     con.close()
 
     registrar_fase1(
@@ -371,20 +443,17 @@ def ejecutar_gates_fase1(
         period_id=period_id,
         ruta_parquet=ruta_wknew,
         estatus="APROBADO",
-        ruta_rr29=out_rr29_pq,
+        ruta_rr29=out_rr29_csv,
         detalle_gate=f"OK ({time.time() - t0:.1f}s) | var_tot={n_var_tot} | var_90={n_var_90}",
     )
 
     print("\n" + "=" * 85)
     print(f"[FASE 1 APROBADA - NUEVO RR29 LISTO] {pais} W{sem_new} (P{period_id}) en {time.time() - t0:.1f}s")
-    print(f"  -> Parquet : {os.path.abspath(out_rr29_pq)}")
-    if out_rr29_csv:
-        print(f"  -> CSV Sam : {os.path.abspath(out_rr29_csv)}")
+    print(f"  -> CSV Sam : {os.path.abspath(out_rr29_csv)}")
     print("  -> Siguiente paso manual: Pasar a Sam (CAT NIQ OGRDS) -> Edwin (Predicción) -> Sam (Reponer CAT NIQ).")
     print("=" * 85, flush=True)
 
     return True, "APROBADO", {
-        "ruta_rr29_parquet": out_rr29_pq,
         "ruta_rr29_csv": out_rr29_csv,
         "neg1_count": n_neg1,
         "var_totales": n_var_tot,
@@ -392,7 +461,6 @@ def ejecutar_gates_fase1(
         "reporte_gate1": ruta_rep_g1,
         "reporte_gate2": ruta_rep_g2,
     }
-
 
 if __name__ == "__main__":
     # Prueba directa sobre la última extracción ejecutada en el paso anterior
