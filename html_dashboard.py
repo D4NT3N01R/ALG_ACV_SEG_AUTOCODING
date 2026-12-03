@@ -304,7 +304,7 @@ def generar_html_dashboard(mapa_semanas=None):
     {tablas_desglose}
 
     <div style="font-size: 10px; color: #9CA3AF; margin-top: 25px; max-width: 680px; border-top: 1px solid #E5E7EB; padding-top: 6px;">
-        Procesamiento automático DuckDB Cap-and-Trade. Archivos Excel completos disponibles en <code>{BASE_OUT_DIR}/</code>.
+        Procesamiento automático DuckDB Cap-and-Trade. Archivos Excel anexados a la parte inferior de este correo.
     </div>
 </body>
 </html>

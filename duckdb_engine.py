@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Motor Relacional DuckDB Puro:
-- Correcion de redundancia de LPC (hereda LPC e Item_Type directamente del Parquet).
-- Balanceo Cap-and-Trade 90.99% nativo sobre CATEGORIA_NIQ.
-- Columna 'EAN- From Meli': Exclusivamente Predicted Barcode; si no existe, 'SIN EAN'.
-- Columna 'Item_Type': Literal del catálogo de LPC.
-- Cirugía LPC de descripción interna directa (sin joins a archivos externos).
-- Columna 'Venta Valor' como DOUBLE numérico nativo en aud_items_90 y aud_items_tot.
-- Genera las tablas agregadas para gráficas e informes ejecutivos.
+Motor Relacional DuckDB Puro (Optimizado para Datasets Masivos / 50M+ filas):
+- Ingesta en modo VIEW (cero materialización de 53M filas en RAM, streaming columnar directo).
+- PRAGMA preserve_insertion_order = false para acelerar agregaciones de alta densidad.
+- Bypass de Regex en SKU cuando ya viene normalizado a 13 dígitos desde el integrador.
+- Pasa pasivamente 'LPC Sugerida_y_Normalizada', 'LPC_FINAL_SUGERIDA' y 'STATUS_RECUPERADO'.
+- Balanceo Cap-and-Trade 90.99% nativo y métricas basadas en la propuesta validada.
 """
 
 import os
@@ -33,7 +31,12 @@ class ACVDataEngine:
         self.con = duckdb.connect()
 
     def extraer_transacciones(self):
-        self.con.execute("PRAGMA threads = 8; PRAGMA memory_limit = '14GB';")
+        # Desactivar preservación de orden ahorra hasta un 40% de memoria en 50M+ filas
+        self.con.execute("""
+            PRAGMA threads = 8;
+            PRAGMA memory_limit = '14GB';
+            PRAGMA preserve_insertion_order = false;
+        """)
 
         archivo_in = FILE_INPUT_PARQUET
         if not os.path.exists(archivo_in):
@@ -50,27 +53,80 @@ class ACVDataEngine:
         if not os.path.exists(archivo_in):
             raise FileNotFoundError(f"No existe '{FILE_INPUT_PARQUET}' ni sus variantes. Corre primero 'integradoracv.py'.")
 
+        cols_pq = {
+            r[0].strip().upper(): r[0].strip()
+            for r in self.con.execute(f"DESCRIBE SELECT * FROM read_parquet('{archivo_in}')").fetchall()
+        }
+        col_sug_pq = (
+            cols_pq.get("LPC_SUGERIDA_Y_NORMALIZADA")
+            or cols_pq.get("LPC SUGERIDA_Y_NORMALIZADA")
+            or cols_pq.get("LPC_ARMONIZADA")
+            or cols_pq.get("LPC ARMONIZADA")
+        )
+        expr_sug_pq = f'NULLIF(TRIM(TRY_CAST("{col_sug_pq}" AS VARCHAR)), \'\')' if col_sug_pq else "NULL"
+
+        col_lili_pq = (
+            cols_pq.get("LPC_FINAL_SUGERIDA")
+            or cols_pq.get("LPC FINAL SUGERIDA")
+            or cols_pq.get("LPC_FINAL_PROPUESTA")
+            or cols_pq.get("LPC FINAL PROPUESTA")
+        )
+        expr_lili_pq = f'NULLIF(TRIM(TRY_CAST("{col_lili_pq}" AS VARCHAR)), \'\')' if col_lili_pq else "NULL"
+
+        col_strec_pq = (
+            cols_pq.get("STATUS_RECUPERADO")
+            or cols_pq.get("STATUS RECUPERADO")
+            or cols_pq.get("ESTATUS_RECUPERADO")
+        )
+        expr_strec_pq = f'NULLIF(TRIM(TRY_CAST("{col_strec_pq}" AS VARCHAR)), \'\')' if col_strec_pq else "NULL"
+
+        # VISTA en lugar de TABLA: No materializa 53M filas en RAM, lee en streaming columnar
         self.con.execute(f"""
-        CREATE OR REPLACE TABLE ventas_unificadas AS
+        CREATE OR REPLACE VIEW ventas_unificadas AS
+        WITH raw_tx AS (
+            SELECT 
+                '{self.filtro_pais}' AS Pais,
+                COALESCE(TRIM(ID_CADENA), 'SIN_CADENA') AS ID_Cadena,
+                COALESCE(NULLIF(TRIM(DEPARTMENT_DESCRIPTION), ''), 'SIN CATEGORIA') AS Categoria_Completa_MELI,
+                COALESCE(NULLIF(TRIM(DEPARTMENT_DESCRIPTION), ''), 'SIN CATEGORIA') AS Categoria_L1,
+                COALESCE(NULLIF(TRIM(CATEGORIA_NIQ), ''), 'CATEGORIA_NO_IDENTIFICADA') AS CATEGORIA_NIQ,
+                CASE 
+                    WHEN LENGTH(TRIM(COALESCE(SKU, '0'))) = 13 THEN TRIM(SKU)
+                    ELSE LPAD(REGEXP_REPLACE(COALESCE(SKU, '0'), '[^0-9A-Za-z]', '', 'g'), 13, '0')
+                END AS SKU,
+                PREDICTED_BARCODE,
+                DESCRIPCION_PRODUCTO,
+                TRY_CAST(VTS_VALOR AS DOUBLE) AS Venta,
+                NULLIF(TRIM(NANKEY), '') AS NanKey_Base,
+                NULLIF(TRIM(LPC), '') AS LPC_Base,
+                NULLIF(TRIM(ITEM_TYPE), '') AS Item_Type_Base,
+                {expr_sug_pq} AS LPC_Sug_Norm_Base,
+                {expr_lili_pq} AS LPC_Final_Sugerida_Base,
+                {expr_strec_pq} AS Status_Recuperado_Base
+            FROM read_parquet('{archivo_in}')
+            WHERE TRY_CAST(VTS_VALOR AS DOUBLE) > 0
+        )
         SELECT 
-            '{self.filtro_pais}' AS Pais,
-            COALESCE(TRIM(ID_CADENA), 'SIN_CADENA') AS ID_Cadena,
-            COALESCE(NULLIF(TRIM(DEPARTMENT_DESCRIPTION), ''), 'SIN CATEGORIA') AS Categoria_Completa_MELI,
-            COALESCE(NULLIF(TRIM(DEPARTMENT_DESCRIPTION), ''), 'SIN CATEGORIA') AS Categoria_L1,
-            COALESCE(NULLIF(TRIM(CATEGORIA_NIQ), ''), 'CATEGORIA_NO_IDENTIFICADA') AS CATEGORIA_NIQ,
-            LPAD(REGEXP_REPLACE(COALESCE(SKU, '0'), '[^0-9A-Za-z]', '', 'g'), 13, '0') AS SKU,
+            Pais,
+            ID_Cadena,
+            Categoria_Completa_MELI,
+            Categoria_L1,
+            CATEGORIA_NIQ,
+            SKU,
             CASE 
                 WHEN PREDICTED_BARCODE IS NULL OR TRIM(PREDICTED_BARCODE) IN ('', '0', 'SIN EAN', 'NULL', 'NaN') THEN 'SIN EAN'
-                WHEN PREDICTED_BARCODE = LPAD(REGEXP_REPLACE(COALESCE(SKU, '0'), '[^0-9A-Za-z]', '', 'g'), 13, '0') THEN 'SIN EAN'
+                WHEN TRIM(PREDICTED_BARCODE) = SKU THEN 'SIN EAN'
                 ELSE TRIM(PREDICTED_BARCODE)
             END AS Predicted_Barcode,
             COALESCE(NULLIF(TRIM(DESCRIPCION_PRODUCTO), ''), 'SKU_' || SKU) AS Descripcion,
-            TRY_CAST(VTS_VALOR AS DOUBLE) AS Venta,
-            NULLIF(TRIM(NANKEY), '') AS NanKey_Base,
-            NULLIF(TRIM(LPC), '') AS LPC_Base,
-            NULLIF(TRIM(ITEM_TYPE), '') AS Item_Type_Base
-        FROM read_parquet('{archivo_in}')
-        WHERE TRY_CAST(VTS_VALOR AS DOUBLE) > 0;
+            Venta,
+            NanKey_Base,
+            LPC_Base,
+            Item_Type_Base,
+            LPC_Sug_Norm_Base,
+            LPC_Final_Sugerida_Base,
+            Status_Recuperado_Base
+        FROM raw_tx;
         """)
 
         tot_trans = self.con.execute("SELECT COUNT(*) FROM ventas_unificadas").fetchone()[0]
@@ -78,7 +134,7 @@ class ACVDataEngine:
         print(f"-> Transacciones cargadas: {tot_trans:,} | Venta Total: ${tot_vta:,.2f}")
 
     def procesar_catalogo(self):
-        # 1. Base unificada agrupada por SKU con LPC e Item_Type nativos
+        # items_base se calcula directo desde el streaming del Parquet a solo 1.5M filas
         self.con.execute("""
         CREATE OR REPLACE TABLE items_base AS
         SELECT 
@@ -92,12 +148,14 @@ class ACVDataEngine:
             COALESCE(NULLIF(TRIM(MAX(CATEGORIA_NIQ)), ''), 'CATEGORIA_NO_IDENTIFICADA') AS CATEGORIA_NIQ_BASE,
             MAX(LPC_Base) AS direct_LPC,
             MAX(Item_Type_Base) AS direct_Item_Type,
+            COALESCE(MAX(LPC_Sug_Norm_Base), '') AS direct_LPC_Sug_Norm,
+            COALESCE(MAX(LPC_Final_Sugerida_Base), '') AS direct_LPC_Final_Sugerida,
+            COALESCE(MAX(Status_Recuperado_Base), '') AS direct_Status_Recuperado,
             SUM(Venta) AS Venta_Total
         FROM ventas_unificadas
         GROUP BY SKU;
         """)
 
-        # 2. Líderes de descripción
         self.con.execute("""
         CREATE OR REPLACE TABLE items_clasificados AS
         WITH lideres AS (
@@ -117,7 +175,6 @@ class ACVDataEngine:
         LEFT JOIN (SELECT * FROM lideres WHERE rn = 1) l ON a.Descripcion = l.Descripcion;
         """)
 
-        # 3. Totales de mercado por CATEGORIA_NIQ
         self.con.execute("""
         CREATE OR REPLACE TABLE cat_totales_mercado AS
         SELECT 
@@ -129,7 +186,6 @@ class ACVDataEngine:
         GROUP BY CATEGORIA_NIQ;
         """)
 
-        # 4. Pareto Nacional al UMBRAL_PAIS
         self.con.execute(f"""
         CREATE OR REPLACE TABLE pareto_nacional_full AS
         WITH acumulados AS (
@@ -144,7 +200,6 @@ class ACVDataEngine:
         FROM acumulados;
         """)
 
-        # 5. Aislamiento estricto de SKUs sin categoría
         self.con.execute("""
         CREATE OR REPLACE TABLE skus_90_sin_categoria AS
         SELECT * FROM pareto_nacional_full WHERE En_Pareto_Nacional = 1 AND CATEGORIA_NIQ = 'CATEGORIA_NO_IDENTIFICADA';
@@ -157,7 +212,6 @@ class ACVDataEngine:
         tot_ini = self.con.execute("SELECT COUNT(*) FROM base_balanceo_inicial").fetchone()[0]
         print(f"\n[PARETO {UMBRAL_PAIS*100:.2f}%] Entrada: {tot_p90:,} SKUs | Base Categorizada: {tot_ini:,} SKUs.")
 
-        # 6. Recorte de excedentes
         self.con.execute(f"""
         CREATE OR REPLACE TABLE pareto_categorizado_acum AS
         WITH base AS (
@@ -176,13 +230,11 @@ class ACVDataEngine:
         tot_ced = self.con.execute("SELECT COUNT(*) FROM pareto_categorizado_acum WHERE Es_Excedente_Recorte = 1").fetchone()[0]
         print(f"[BALANCEO NIQ] Orgánicos Conservados: {tot_org:,} | Donantes Cedidos: {tot_ced:,}")
 
-        # 7. Bolsa de presupuesto donante
         self.con.execute("""
         CREATE OR REPLACE TABLE bolsa_presupuesto_donante AS
         SELECT COALESCE(SUM(Venta_Total), 0.0) AS Bolsa_Venta_Disponible FROM pareto_categorizado_acum WHERE Es_Excedente_Recorte = 1;
         """)
 
-        # 8. Déficit por categoría
         self.con.execute(f"""
         CREATE OR REPLACE TABLE cat_cobertura_post_recorte AS
         SELECT 
@@ -195,7 +247,6 @@ class ACVDataEngine:
         GROUP BY t.CATEGORIA_NIQ, t.Venta_Mercado_Cat;
         """)
 
-        # 9. Absorción secuencial
         self.con.execute("""
         CREATE OR REPLACE TABLE deficit_candidates_ranked AS
         WITH cat_ranking AS (
@@ -226,21 +277,19 @@ class ACVDataEngine:
         tot_abs = self.con.execute("SELECT COUNT(*) FROM deficit_candidates_ranked").fetchone()[0]
         print(f"[ABSORCIÓN] SKUs Absorbidos para Salvar Categorías: {tot_abs:,}")
 
-        # 10. Consolidación Cap-and-Trade (con LPC e Item_Type preservados)
         self.con.execute("""
         CREATE OR REPLACE TABLE pareto_90_base AS
         SELECT Ranking, ID_Cadena, SKU, Predicted_Barcode, Descripcion, Categoria_Completa_MELI, Categoria_L1,
                Venta_Total, direct_NanKey, Lider_NanKey, CATEGORIA_NIQ, Peso_Venta, Peso_Acumulado, 'ORGANICO' AS Origen_Item,
-               direct_LPC, direct_Item_Type
+               direct_LPC, direct_Item_Type, direct_LPC_Sug_Norm, direct_LPC_Final_Sugerida, direct_Status_Recuperado
         FROM pareto_categorizado_acum WHERE Es_Excedente_Recorte = 0
         UNION ALL
         SELECT Ranking, ID_Cadena, SKU, Predicted_Barcode, Descripcion, Categoria_Completa_MELI, Categoria_L1,
                Venta_Total, direct_NanKey, Lider_NanKey, CATEGORIA_NIQ, Peso_Venta, Peso_Acumulado, 'ABSORBIDO_BALANCEO' AS Origen_Item,
-               direct_LPC, direct_Item_Type
+               direct_LPC, direct_Item_Type, direct_LPC_Sug_Norm, direct_LPC_Final_Sugerida, direct_Status_Recuperado
         FROM deficit_candidates_ranked;
         """)
 
-        # 11. Detalle Base al 90%
         self.con.execute("""
         CREATE OR REPLACE TABLE pareto_items_detalle AS
         SELECT 
@@ -252,11 +301,10 @@ class ACVDataEngine:
             (a.Venta_Total / SUM(a.Venta_Total) OVER()) AS Peso_En_Prioritarios,
             (SUM(a.Venta_Total) OVER(ORDER BY a.Venta_Total DESC, a.SKU ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) / SUM(a.Venta_Total) OVER()) AS Acumulado_En_Prioritarios,
             a.Peso_Venta AS Peso_En_Pais, a.Peso_Acumulado AS Acumulado_En_Pais, a.Origen_Item,
-            a.direct_LPC, a.direct_Item_Type
+            a.direct_LPC, a.direct_Item_Type, a.direct_LPC_Sug_Norm, a.direct_LPC_Final_Sugerida, a.direct_Status_Recuperado
         FROM pareto_90_base a;
         """)
 
-        # 12. Catálogo Total 100%
         self.con.execute("""
         CREATE OR REPLACE TABLE items_consolidados AS
         SELECT 
@@ -268,17 +316,18 @@ class ACVDataEngine:
             CASE WHEN p.SKU IS NOT NULL THEN 'DENTRO DEL 90%' ELSE 'FUERA DEL 90% (10% RESTANTE)' END AS Estatus_90,
             COALESCE(p.Origen_Item, 'FUERA_DEL_90') AS Origen_Item,
             COALESCE(p.direct_LPC, u.direct_LPC) AS direct_LPC,
-            COALESCE(p.direct_Item_Type, u.direct_Item_Type) AS direct_Item_Type
+            COALESCE(p.direct_Item_Type, u.direct_Item_Type) AS direct_Item_Type,
+            COALESCE(p.direct_LPC_Sug_Norm, u.direct_LPC_Sug_Norm, '') AS direct_LPC_Sug_Norm,
+            COALESCE(p.direct_LPC_Final_Sugerida, u.direct_LPC_Final_Sugerida, '') AS direct_LPC_Final_Sugerida,
+            COALESCE(p.direct_Status_Recuperado, u.direct_Status_Recuperado, '') AS direct_Status_Recuperado
         FROM pareto_nacional_full u
         LEFT JOIN pareto_items_detalle p ON u.SKU = p.SKU;
         """)
 
     def procesar_auditoria_lpc(self):
-        """Aplica auditoría sin releer archivos LPC: usa datos nativos y catálogos de Pharma/Perecederos."""
         print(f"\n-> Aplicando auditoría LPC ({self.filtro_pais})...")
         es_pharma = "1" if self.filtro_pais in ["MEX", "COL", "BRA"] else "0"
 
-        # 1. Cargar Pharma
         if self.filtro_pais in ["MEX", "COL", "BRA"] and os.path.exists(FILE_PHARMA):
             df_ph = pd.read_excel(FILE_PHARMA, dtype=str)
             cols_ph = {str(c).strip().upper(): c for c in df_ph.columns}
@@ -295,7 +344,6 @@ class ACVDataEngine:
         else:
             self.con.execute("CREATE OR REPLACE TABLE pharma_ref (PC_NORM VARCHAR, DESC_NORM VARCHAR);")
 
-        # 2. Cargar Perecederos
         if os.path.exists(FILE_PERECEDEROS):
             df_pr = pd.read_excel(FILE_PERECEDEROS, dtype=str)
             cols_pr = {str(c).strip().upper(): c for c in df_pr.columns}
@@ -309,7 +357,6 @@ class ACVDataEngine:
         else:
             self.con.execute("CREATE OR REPLACE TABLE perecederos_ref (LPC_NORM VARCHAR);")
 
-        # 3. Líderes de Cirugía LPC (calculados directamente sobre los datos nativos)
         self.con.execute("""
         CREATE OR REPLACE TABLE lideres_lpc_desc AS
         WITH c AS (
@@ -326,7 +373,7 @@ class ACVDataEngine:
         SELECT Descripcion, LPC AS Lider_LPC, Item_Type AS Lider_Item_Type FROM c WHERE rn = 1;
         """)
 
-        # 4. Tabla aud_items_90 con 'Venta Valor'
+        # aud_items_90
         self.con.execute(f"""
         CREATE OR REPLACE TABLE aud_items_90 AS
         WITH matched AS (
@@ -419,9 +466,7 @@ class ACVDataEngine:
                 END AS Segmento_Base,
 
                 CASE 
-                    WHEN REGEXP_MATCHES(c.Descripcion, '(?i)\\b(combo|kit|set|duo|trio)\\b')
-                         OR REGEXP_MATCHES(c.Descripcion, '\\s\\+\\s')
-                         OR REGEXP_MATCHES(c.Descripcion, '^\\s*\\+\\s*')
+                    WHEN REGEXP_MATCHES(c.Descripcion, '(?i)\\b(combo|kit|set|duo|trio)\\b|\\s\\+\\s|^\\s*\\+\\s*')
                          OR UPPER(c.LPC_Final) LIKE '%BANDED%'
                     THEN 'POSIBLE BANDED PACK'
                     ELSE 'INDIVIDUAL'
@@ -443,11 +488,14 @@ class ACVDataEngine:
             CASE WHEN UPPER(TRIM(Item_Type_Final)) = 'STANDARD' THEN 'NO' ELSE 'SI' END AS "Resultado esperado",
             Segmento_Base AS "Interpretación",
             CASE WHEN UPPER(TRIM(Item_Type_Final)) = 'STANDARD' THEN 'NO' ELSE 'SI' END AS "Items to predict LPC_Eber",
-            Posible_Banded_Pack_Flag AS "Posible Banded Pack"
+            Posible_Banded_Pack_Flag AS "Posible Banded Pack",
+            COALESCE(direct_LPC_Sug_Norm, '') AS "LPC Sugerida_y_Normalizada",
+            COALESCE(direct_LPC_Final_Sugerida, '') AS "LPC_FINAL_SUGERIDA",
+            COALESCE(direct_Status_Recuperado, '') AS "STATUS_RECUPERADO"
         FROM seg ORDER BY Ranking_Prioritario ASC;
         """)
 
-        # 5. Tabla aud_items_tot con 'Venta Valor'
+        # aud_items_tot
         self.con.execute(f"""
         CREATE OR REPLACE TABLE aud_items_tot AS
         WITH matched AS (
@@ -487,37 +535,26 @@ class ACVDataEngine:
         eval_grupos AS (
             SELECT 
                 m.*,
-                COUNT(*) OVER (PARTITION BY m.Descripcion) AS total_skus_desc,
-                MAX(CASE WHEN UPPER(TRIM(m.Item_Type_Final)) = 'STANDARD' AND m.LPC_Final NOT IN ('NO MATCH', '') THEN 1 ELSE 0 END) 
-                    OVER (PARTITION BY m.Descripcion) AS tiene_standard_desc,
-                FIRST_VALUE(m.NanKey) OVER (
-                    PARTITION BY m.Descripcion 
-                    ORDER BY 
-                        CASE WHEN UPPER(TRIM(m.Item_Type_Final)) = 'STANDARD' AND m.LPC_Final NOT IN ('NO MATCH', '') THEN 0 ELSE 1 END ASC,
-                        m.Venta_Total DESC, 
-                        m.SKU ASC
-                ) AS nankey_lider_desc
-            FROM matched m
-        ),
-        clasif_autocoding AS (
-            SELECT 
-                eg.*,
-                COALESCE(eg.pareto_Status_Autocoding, CASE 
-                    WHEN UPPER(TRIM(eg.Item_Type_Final)) = 'STANDARD' AND eg.LPC_Final NOT IN ('NO MATCH', '') 
-                        THEN 'AUTOCODING'
-                    WHEN eg.tiene_standard_desc = 1 
-                        THEN 'POSIBLE AUTOCODING POR IGUALDAD DE DESCRIPCIÓN'
-                    WHEN eg.total_skus_desc > 1 
-                        THEN 'NUEVA DESCRIPCIÓN CON MÁS DE UN SKU' 
-                    ELSE 'NUEVA DESCRIPCIÓN CON SKU ÚNICO' 
-                END) AS Status_Autocoding_Final,
+                COALESCE(m.pareto_Status_Autocoding, 
+                    CASE 
+                        WHEN UPPER(TRIM(m.Item_Type_Final)) = 'STANDARD' AND m.LPC_Final NOT IN ('NO MATCH', '') 
+                            THEN 'AUTOCODING'
+                        WHEN MAX(CASE WHEN UPPER(TRIM(m.Item_Type_Final)) = 'STANDARD' AND m.LPC_Final NOT IN ('NO MATCH', '') THEN 1 ELSE 0 END) OVER (PARTITION BY m.Descripcion) = 1 
+                            THEN 'POSIBLE AUTOCODING POR IGUALDAD DE DESCRIPCIÓN'
+                        WHEN COUNT(*) OVER (PARTITION BY m.Descripcion) > 1 
+                            THEN 'NUEVA DESCRIPCIÓN CON MÁS DE UN SKU' 
+                        ELSE 'NUEVA DESCRIPCIÓN CON SKU ÚNICO' 
+                    END
+                ) AS Status_Autocoding_Final,
                 
-                COALESCE(eg.pareto_NanKey, CASE 
-                    WHEN eg.tiene_standard_desc = 1 AND UPPER(TRIM(eg.Item_Type_Final)) != 'STANDARD'
-                        THEN COALESCE(NULLIF(TRIM(eg.nankey_lider_desc), ''), eg.NanKey, 'SIN NANKEY')
-                    ELSE COALESCE(NULLIF(TRIM(eg.NanKey), ''), 'SIN NANKEY')
-                END) AS NanKey_Final
-            FROM eval_grupos eg
+                COALESCE(m.pareto_NanKey, 
+                    CASE 
+                        WHEN MAX(CASE WHEN UPPER(TRIM(m.Item_Type_Final)) = 'STANDARD' AND m.LPC_Final NOT IN ('NO MATCH', '') THEN 1 ELSE 0 END) OVER (PARTITION BY m.Descripcion) = 1 AND UPPER(TRIM(m.Item_Type_Final)) != 'STANDARD'
+                            THEN COALESCE(NULLIF(TRIM(FIRST_VALUE(m.NanKey) OVER (PARTITION BY m.Descripcion ORDER BY CASE WHEN UPPER(TRIM(m.Item_Type_Final)) = 'STANDARD' AND m.LPC_Final NOT IN ('NO MATCH', '') THEN 0 ELSE 1 END ASC, m.Venta_Total DESC, m.SKU ASC)), ''), m.NanKey, 'SIN NANKEY')
+                        ELSE COALESCE(NULLIF(TRIM(m.NanKey), ''), 'SIN NANKEY')
+                    END
+                ) AS NanKey_Final
+            FROM matched m
         ),
         seg AS (
             SELECT 
@@ -546,14 +583,12 @@ class ACVDataEngine:
                 END) AS Segmento_Base,
 
                 COALESCE(pareto_Banded_Flag, CASE 
-                    WHEN REGEXP_MATCHES(c.Descripcion, '(?i)\\b(combo|kit|set|duo|trio)\\b')
-                         OR REGEXP_MATCHES(c.Descripcion, '\\s\\+\\s')
-                         OR REGEXP_MATCHES(c.Descripcion, '^\\s*\\+\\s*')
+                    WHEN REGEXP_MATCHES(c.Descripcion, '(?i)\\b(combo|kit|set|duo|trio)\\b|\\s\\+\\s|^\\s*\\+\\s*')
                          OR UPPER(c.LPC_Final) LIKE '%BANDED%'
                     THEN 'POSIBLE BANDED PACK'
                     ELSE 'INDIVIDUAL'
                 END) AS Posible_Banded_Pack_Flag
-            FROM clasif_autocoding c
+            FROM eval_grupos c
         )
         SELECT 
             SKU AS "SKU- Internal Code",
@@ -570,11 +605,14 @@ class ACVDataEngine:
             CASE WHEN UPPER(TRIM(Item_Type_Final)) = 'STANDARD' THEN 'NO' ELSE 'SI' END AS "Resultado esperado",
             Segmento_Base AS "Interpretación",
             CASE WHEN UPPER(TRIM(Item_Type_Final)) = 'STANDARD' THEN 'NO' ELSE 'SI' END AS "Items to predict LPC_Eber",
-            Posible_Banded_Pack_Flag AS "Posible Banded Pack"
+            Posible_Banded_Pack_Flag AS "Posible Banded Pack",
+            COALESCE(direct_LPC_Sug_Norm, '') AS "LPC Sugerida_y_Normalizada",
+            COALESCE(direct_LPC_Final_Sugerida, '') AS "LPC_FINAL_SUGERIDA",
+            COALESCE(direct_Status_Recuperado, '') AS "STATUS_RECUPERADO"
         FROM seg ORDER BY Ranking ASC;
         """)
 
-        # 6. Tablas de Resumen Ejecutivo
+        # Tablas de resumen para la hoja Summary
         self.con.execute("""
         CREATE OR REPLACE TABLE summary_autocoding_90 AS
         WITH ord AS (
@@ -647,7 +685,7 @@ class ACVDataEngine:
         FROM cnt ORDER BY CASE WHEN Tipo_Empaque = 'INDIVIDUAL' THEN 1 ELSE 2 END ASC;
         """)
 
-        # 7. Tabla para la Gráfica Única (respetando CATEGORIA_NIQ oficial)
+        # items_al_90_level_categoria evaluado sobre la propuesta normalizada
         self.con.execute(f"""
         CREATE OR REPLACE TABLE items_al_90_level_categoria AS
         WITH p90_clasif AS (
@@ -657,8 +695,10 @@ class ACVDataEngine:
                 CASE 
                     WHEN UPPER(CATEGORIA_NIQ) LIKE '(OUT)%' THEN 'OUT'
                     WHEN UPPER(CATEGORIA_NIQ) LIKE '(IN)%' THEN 'IN'
+                    WHEN UPPER("LPC Sugerida_y_Normalizada") LIKE '%(OUT)%' THEN 'OUT'
+                    WHEN UPPER("LPC Sugerida_y_Normalizada") LIKE '%(IN)%' THEN 'IN'
                     ELSE 'ESTANDAR'
-                    END AS Tipo_Segmento
+                END AS Tipo_Segmento
             FROM aud_items_90
         ),
         p90_agg AS (

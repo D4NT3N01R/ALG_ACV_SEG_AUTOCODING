@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 CONSTRUCTOR DE REPORTES EXCEL OFICIALES (XLSXWRITER)
-- Sin tocar DuckDB: se divide df_cat en 2 secciones dentro de la misma hoja 'items_al_90%_level_categoria'.
-- 2 Gráficas separadas en pestañas dedicadas:
-    1. 'Grafica_Standard_IN': Solo categorías Estándar e IN (sin huecos de OUT).
-    2. 'Grafica_OUT': Solo categorías OUT (sin huecos de Estándar/IN).
-- Fondo blanco puro (hide_gridlines(2)) y bordes corporativos solo en tablas.
-- Particionamiento dinámico con FILAS_MAX_POR_HOJA para catálogos masivos.
+- Particionamiento dinámico con FILAS_MAX_POR_HOJA.
+- Incluye anchos asignados para las columnas finales:
+    * Columna P: 'LPC Sugerida_y_Normalizada' (32)
+    * Columna Q: 'LPC_FINAL_SUGERIDA' (32)
+    * Columna R: 'STATUS_RECUPERADO' (30)
 """
 
 import os
@@ -50,7 +49,6 @@ class ExcelReportBuilder:
         self._init_formatos()
 
     def _init_formatos(self):
-        """Inicializa la paleta corporativa y estilos con bordes visibles."""
         self.fmt_title = self.wb.add_format({
             'bold': True, 'font_size': 14, 'font_color': '#1B365D', 'valign': 'vcenter'
         })
@@ -63,7 +61,6 @@ class ExcelReportBuilder:
             'align': 'center', 'valign': 'vcenter', 'border': 1, 'font_size': 9
         })
 
-        # Celdas base (con bordes para resaltar sobre el fondo blanco)
         self.fmt_txt = self.wb.add_format({'font_size': 9, 'border': 1, 'valign': 'vcenter'})
         self.fmt_center = self.wb.add_format({'font_size': 9, 'border': 1, 'align': 'center', 'valign': 'vcenter'})
         self.fmt_c = self.wb.add_format({'num_format': '$#,##0.00', 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
@@ -74,13 +71,11 @@ class ExcelReportBuilder:
         self.fmt_total_int = self.wb.add_format({'bold': True, 'num_format': '#,##0', 'font_size': 9, 'border': 1, 'bg_color': '#D9E1F2', 'valign': 'vcenter', 'align': 'right'})
         self.fmt_total_lbl = self.wb.add_format({'bold': True, 'font_size': 9, 'border': 1, 'bg_color': '#D9E1F2', 'valign': 'vcenter'})
 
-        # Colores Status_Autocoding
         self.fmt_auto = self.wb.add_format({'bg_color': '#E2EFDA', 'font_color': '#375623', 'bold': True, 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
         self.fmt_posible = self.wb.add_format({'bg_color': '#DDEBF7', 'font_color': '#1F4E78', 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
         self.fmt_multi = self.wb.add_format({'bg_color': '#FFF2CC', 'font_color': '#7F6000', 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
         self.fmt_single = self.wb.add_format({'bg_color': '#F2F2F2', 'font_color': '#595959', 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
 
-        # Colores Interpretación / Segmentos
         self.fmt_d = self.wb.add_format({'bg_color': '#C6EFCE', 'font_color': '#006100', 'bold': True, 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
         self.fmt_s25 = self.wb.add_format({'bg_color': '#FCE4D6', 'font_color': '#C65911', 'bold': True, 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
         self.fmt_surg = self.wb.add_format({'bg_color': '#D9E1F2', 'font_color': '#203764', 'bold': True, 'font_size': 9, 'border': 1, 'valign': 'vcenter'})
@@ -106,11 +101,7 @@ class ExcelReportBuilder:
         if s == 'NO MATCH': return self.fmt_nomatch
         return self.fmt_hf
 
-    # -------------------------------------------------------------------------
-    # 1. SUMMARY
-    # -------------------------------------------------------------------------
     def construir_summary(self, con: duckdb.DuckDBPyConnection):
-        """Genera la carátula ejecutiva con las fases de balanceo y tablas cruzadas."""
         ws = self.wb.add_worksheet("Summary")
         ws.set_tab_color('#1B365D')
         ws.hide_gridlines(2)
@@ -118,7 +109,6 @@ class ExcelReportBuilder:
         ws.merge_range("A1:G1", f"REPORTE EJECUTIVO DE BALANCEO Y AUTOCODIFICACIÓN ({self.filtro_pais})", self.fmt_title)
         ws.write("A2", f"Fecha de Proceso: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", self.fmt_txt)
 
-        # I. Matriz de Balanceo ACV
         ws.merge_range("A4:E4", "I. FASES DE BALANCEO CAP-AND-TRADE (PARETO NACIONAL VS CATEGORÍA NIQ)", self.fmt_sec_hdr)
         hdrs_bal = ["Fase del Proceso", "Descripción", "SKUs", "Venta Valor ($)", "% Venta Mercado"]
         for c_idx, h in enumerate(hdrs_bal):
@@ -141,7 +131,7 @@ class ExcelReportBuilder:
             ("Aislamiento Sin Categoría", "SKUs en Top 90% sin correspondencia en NIQ", tot_sincat[0], tot_sincat[1], tot_sincat[1] / v_base),
             ("Base Categorizada Inicial", "Base nacional clasificada en categorías NIQ", tot_ini[0], tot_ini[1], tot_ini[1] / v_base),
             ("Donantes Excedentes Cedidos", "SKUs que superan la meta de su categoría (Bolsa)", tot_ced[0], tot_ced[1], tot_ced[1] / v_base),
-            ("Base Orgánica Conservada", "SKUs retenidos dentro de la cuota de su categoría", tot_org[0], tot_org[1], tot_org[0] / v_base),
+            ("Base Orgánica Conservada", "SKUs retenidos dentro de la cuota de su categoría", tot_org[0], tot_org[1], tot_org[1] / v_base),
             ("Absorbidos por Déficit", "SKUs absorbidos fuera del 90% para rescatar categorías", tot_abs[0], tot_abs[1], tot_abs[1] / v_base),
             ("Portafolio Final Consolidado (90%)", "Base final equilibrada para auditoría LPC", tot_fin[0], tot_fin[1], tot_fin[1] / v_base),
         ]
@@ -154,7 +144,6 @@ class ExcelReportBuilder:
             ws.write(fila, 3, f[3], self.fmt_c)
             ws.write(fila, 4, f[4], self.fmt_p)
 
-        # II. Autocodificación
         r_ini = 15
         ws.merge_range(r_ini, 0, r_ini, 2, "II. AUTOCODIFICACIÓN (TOP 90%)", self.fmt_sec_hdr)
         ws.merge_range(r_ini, 4, r_ini, 6, "AUTOCODIFICACIÓN (UNIVERSO TOTAL)", self.fmt_sec_hdr)
@@ -186,7 +175,6 @@ class ExcelReportBuilder:
         ws.write(f_tot_a, 5, df_atot['Count_of_Descripcion_MELI'].sum(), self.fmt_total_int)
         ws.write(f_tot_a, 6, 1.0, self.fmt_p)
 
-        # III. Segmentación
         r_seg = f_tot_a + 3
         ws.merge_range(r_seg, 0, r_seg, 2, "III. SEGMENTACIÓN / INTERPRETACIÓN (TOP 90%)", self.fmt_sec_hdr)
         ws.merge_range(r_seg, 4, r_seg, 6, "SEGMENTACIÓN / INTERPRETACIÓN (TOTAL)", self.fmt_sec_hdr)
@@ -219,7 +207,6 @@ class ExcelReportBuilder:
         ws.write(f_tot_s, 5, df_stot['Count_of_SKUs'].sum(), self.fmt_total_int)
         ws.write(f_tot_s, 6, 1.0, self.fmt_p)
 
-        # IV. Banded Pack
         r_bnd = f_tot_s + 3
         ws.merge_range(r_bnd, 0, r_bnd, 2, "IV. POSIBLE BANDED PACK (TOP 90%)", self.fmt_sec_hdr)
         ws.merge_range(r_bnd, 4, r_bnd, 6, "POSIBLE BANDED PACK (TOTAL)", self.fmt_sec_hdr)
@@ -260,11 +247,7 @@ class ExcelReportBuilder:
         ws.set_column("G:G", 16)
         print("-> Hoja 'Summary' generada exitosamente.")
 
-    # -------------------------------------------------------------------------
-    # 2. MÉTRICAS POR CATEGORÍA + 2 GRÁFICAS TOTALMENTE AISLADAS
-    # -------------------------------------------------------------------------
     def construir_hoja_metricas_categoria(self, con: duckdb.DuckDBPyConnection):
-        """Separa los datos en 2 sub-tablas en la misma hoja y genera 2 gráficas aisladas."""
         sheet_data = "items_al_90%_level_categoria"
         ws_data = self.wb.add_worksheet(sheet_data)
         ws_data.set_tab_color('#7030A0')
@@ -272,8 +255,6 @@ class ExcelReportBuilder:
 
         df_cat = con.execute("SELECT * FROM items_al_90_level_categoria").fetchdf().fillna(0)
 
-        # Criterio estricto de aislamiento:
-        # Son OUT las categorías cuyo nombre empieza por (OUT) o que solo tienen cobertura en OUT
         es_out = df_cat['Categoria NielsenIQ'].str.upper().str.contains(r'^\s*\(OUT\)') | (
             (df_cat['% OUT'] > 0) & (df_cat['% Estándar'] == 0) & (df_cat['% IN'] == 0)
         )
@@ -284,9 +265,6 @@ class ExcelReportBuilder:
         n_std = len(df_std_in)
         n_out = len(df_out)
 
-        # ---------------------------------------------------------------------
-        # SECCIÓN 1: TABLA ESTÁNDAR + IN (Comienza en fila 0)
-        # ---------------------------------------------------------------------
         ws_data.merge_range("A1:L1", "  1. COBERTURA ACV POR CATEGORÍA: ESTÁNDAR + IN", self.fmt_sec_hdr)
         for col_idx, col_name in enumerate(df_std_in.columns):
             ws_data.write(1, col_idx, col_name, self.fmt_tbl_hdr)
@@ -300,10 +278,7 @@ class ExcelReportBuilder:
                 else: fmt = self.fmt_txt
                 ws_data.write(row_idx + 2, col_idx, val, fmt)
 
-        # ---------------------------------------------------------------------
-        # SECCIÓN 2: TABLA HIJOS OUT (Comienza después de la Tabla 1)
-        # ---------------------------------------------------------------------
-        fila_out_hdr = n_std + 4  # Índice Python 0-based
+        fila_out_hdr = n_std + 4
         ws_data.merge_range(f"A{fila_out_hdr + 1}:L{fila_out_hdr + 1}", "  2. COBERTURA ACV POR CATEGORÍA: HIJOS OUT", self.fmt_sec_hdr)
         for col_idx, col_name in enumerate(df_out.columns):
             ws_data.write(fila_out_hdr + 1, col_idx, col_name, self.fmt_tbl_hdr)
@@ -319,11 +294,7 @@ class ExcelReportBuilder:
 
         ws_data.set_column("A:A", 38)
         ws_data.set_column("B:L", 16)
-        print(f"-> Hoja '{sheet_data}' generada con 2 subtablas ({n_std} Standard/IN y {n_out} OUT).")
 
-        # =====================================================================
-        # GRÁFICA 1: ESTÁNDAR + IN (Pestaña Dedicada, Rango de Tabla 1)
-        # =====================================================================
         if n_std > 0:
             ws_chart1 = self.wb.add_worksheet("Grafica_Standard_IN")
             ws_chart1.set_tab_color('#1B365D')
@@ -332,7 +303,6 @@ class ExcelReportBuilder:
             chart_std_in = self.wb.add_chart({'type': 'column', 'subtype': 'stacked'})
             rango_cats_std = f"='{sheet_data}'!$A$3:$A${n_std + 2}"
 
-            # 1. Estándar (Verde)
             chart_std_in.add_series({
                 'name':       f"='{sheet_data}'!$H$2",
                 'categories': rango_cats_std,
@@ -340,7 +310,6 @@ class ExcelReportBuilder:
                 'fill':       {'color': '#70AD47'}
             })
 
-            # 2. IN (Amarillo / Ocre)
             chart_std_in.add_series({
                 'name':       f"='{sheet_data}'!$I$2",
                 'categories': rango_cats_std,
@@ -348,7 +317,6 @@ class ExcelReportBuilder:
                 'fill':       {'color': '#FFC000'}
             })
 
-            # Línea de Meta 90.99%
             line_meta1 = self.wb.add_chart({'type': 'line'})
             line_meta1.add_series({
                 'name':       f"='{sheet_data}'!$L$2",
@@ -380,22 +348,16 @@ class ExcelReportBuilder:
             chart_std_in.set_size({'width': ancho_std, 'height': 750})
             ws_chart1.insert_chart('B2', chart_std_in)
 
-        # =====================================================================
-        # GRÁFICA 2: EXCLUSIVA OUT (Pestaña Dedicada, Rango de Tabla 2)
-        # =====================================================================
         if n_out > 0:
             ws_chart2 = self.wb.add_worksheet("Grafica_OUT")
             ws_chart2.set_tab_color('#E06666')
             ws_chart2.hide_gridlines(2)
 
             chart_out = self.wb.add_chart({'type': 'column'})
-
-            # Rango exacto de la sub-tabla 2 en Excel
             r_start_out = fila_out_hdr + 3
             r_end_out = fila_out_hdr + 2 + n_out
             rango_cats_out = f"='{sheet_data}'!$A${r_start_out}:$A${r_end_out}"
 
-            # OUT (Rosa / Rojo Suave)
             chart_out.add_series({
                 'name':       f"='{sheet_data}'!$J${fila_out_hdr + 2}",
                 'categories': rango_cats_out,
@@ -403,7 +365,6 @@ class ExcelReportBuilder:
                 'fill':       {'color': '#E06666'}
             })
 
-            # Línea de Meta 90.99%
             line_meta2 = self.wb.add_chart({'type': 'line'})
             line_meta2.add_series({
                 'name':       f"='{sheet_data}'!$L${fila_out_hdr + 2}",
@@ -420,7 +381,7 @@ class ExcelReportBuilder:
             chart_out.set_x_axis({
                 'name': 'Categoría NielsenIQ (Hijos OUT)',
                 'label_position': 'low',
-                'text_rotation': -45,  # Al ser pocas categorías, a -45° quedan legibles y ejecutivas
+                'text_rotation': -45,
                 'num_font': {'size': 9}
             })
             chart_out.set_y_axis({
@@ -431,18 +392,11 @@ class ExcelReportBuilder:
             })
             chart_out.set_legend({'position': 'top'})
 
-            # Ancho proporcional para que las pocas barras no se deformen
             ancho_out = max(800, n_out * 140)
             chart_out.set_size({'width': ancho_out, 'height': 650})
             ws_chart2.insert_chart('B2', chart_out)
 
-            print(f"-> Gráficas generadas: 'Grafica_Standard_IN' ({n_std} barras) y 'Grafica_OUT' ({n_out} barras).")
-
-    # -------------------------------------------------------------------------
-    # 3. DETALLE DE ITEMS (construir_hoja_items)
-    # -------------------------------------------------------------------------
     def construir_hoja_items(self, con: duckdb.DuckDBPyConnection, tabla_origen: str, nombre_hoja: str, tab_color: str = None):
-        """Vuelca los registros de auditoría aplicando particionamiento dinámico por FILAS_MAX_POR_HOJA."""
         if not tab_color:
             tab_color = "#2F5597" if "90" in nombre_hoja or "90" in tabla_origen else "#595959"
 
@@ -477,6 +431,9 @@ class ExcelReportBuilder:
             ws_part.set_column("I:I", 30)  # Depto Meli
             ws_part.set_column("J:K", 28)  # Categorías NIQ
             ws_part.set_column("L:O", 18)  # Interpretaciones y flags
+            ws_part.set_column("P:P", 32)  # LPC Sugerida_y_Normalizada
+            ws_part.set_column("Q:Q", 32)  # LPC_FINAL_SUGERIDA
+            ws_part.set_column("R:R", 30)  # STATUS_RECUPERADO
             return ws_part
 
         part = 1
@@ -514,21 +471,12 @@ class ExcelReportBuilder:
 
         cur.close()
 
-        if num_particiones > 1:
-            print(f"-> Tabla '{tabla_origen}' dividida en {num_particiones} hojas ({tot_filas:,} registros, límite {limite_filas:,}).")
-        else:
-            print(f"-> Hoja '{nombre_hoja}' generada ({tot_filas:,} registros).")
-
-    # Métodos compatibles
     def construir_detalle_90(self, con: duckdb.DuckDBPyConnection):
         self.construir_hoja_items(con, "aud_items_90", "Items_al_90%", "#2F5597")
 
     def construir_detalle_total(self, con: duckdb.DuckDBPyConnection):
         self.construir_hoja_items(con, "aud_items_tot", "Total_de_Items", "#595959")
 
-    # -------------------------------------------------------------------------
-    # 4. CIERRE Y GUARDADO
-    # -------------------------------------------------------------------------
     def guardar(self):
         self.wb.close()
         print("\n" + "=" * 80)
