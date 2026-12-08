@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-INTEGRADOR ACV V3: CRUCE ORACLE PARQUET + PARQUET VALIDACIÓN EDWIN/SAM (DIRECTO EN MEMORIA)
+INTEGRADOR ACV V3.1: CRUCE ORACLE PARQUET + PARQUET VALIDACIÓN EDWIN/SAM (DIRECTO EN MEMORIA)
 - Detecta y lee directamente VALIDACION_LPC_{ISO2}*.parquet (cero CSV intermedio).
-- Protege la detección de 'LPC- From OGRDs  loads' (inmune a doble espacio y sin pisar sugeridas).
-- Proyecta LPC_SUGERIDA_Y_NORMALIZADA, LPC_FINAL_SUGERIDA y STATUS_RECUPERADO a duckdb_engine.py.
+- Restaura formatear_lpc_5_digitos() y la cascada oficial de norecup_2.py para:
+    * LPC (OGRDs)
+    * LPC_SUGERIDA_Y_NORMALIZADA (normalizada a 5 dígitos + prefijos IN/OUT + subcódigos)
+    * LPC_FINAL_SUGERIDA
+    * STATUS_RECUPERADO
 - Aprovecha los campos enriquecidos de Fase 1 (EAN_FROM_MELI, PC, CATEGORIA, ITEM_TYPE) como respaldo.
 """
 
@@ -11,19 +14,59 @@ import glob
 import os
 import re
 import time
+from functools import lru_cache
+
 import duckdb
 import pandas as pd
 
-from config import FILE_LPC_REF, MAPA_ISO, PAISES
+from config import FILE_LPC_REF, MAPA_ISO, PAISES, DIR_ENTRADA_FASE2
+
+QUITAR_SUBCODIGO = False
+INVALIDOS_SQL = "('', 'NAN', 'NONE', 'NULL', '<NA>', 'SIN CLASIFICAR', 'NO MATCH', 'REVISAR', 'OUT MARKET')"
+
+
+@lru_cache(maxsize=65536)
+def _formatear_lpc_5_digitos(lpc_str: str) -> str:
+    """Replica exacta de formatear_lpc_5_digitos() de norecup_2.py."""
+    if lpc_str is None:
+        return ""
+    s = re.sub(r"\s+", " ", str(lpc_str).strip())
+    if not s or s.upper() in {"NAN", "NONE", "NULL", "<NA>"}:
+        return ""
+    pref_io = ""
+    m_io = re.match(r"^(\((?:IN|OUT)\))\s*(.*)$", s, flags=re.IGNORECASE)
+    if m_io:
+        pref_io = m_io.group(1).upper() + " "
+        s = m_io.group(2).strip()
+    s = re.sub(r"^(\d+)\s*[-/]\s*(\d+)", r"\1-\2", s)
+    izquierda, resto = s.split(" ", 1) if " " in s else (s, "")
+    m_sub = re.match(r"^(\d+)(?:[-/](\d+))?$", izquierda.strip())
+    if m_sub:
+        num_base = int(m_sub.group(1))
+        sub_cod = m_sub.group(2)
+        cod_final = f"{num_base:05d}" if (QUITAR_SUBCODIGO or not sub_cod) else f"{num_base:05d}-{sub_cod}"
+        return f"{pref_io}{cod_final} {resto.strip().upper()}".strip()
+    return f"{pref_io}{s.upper()}".strip()
 
 
 def _limpiar_sql(expr: str) -> str:
     """Convierte vacíos, 'nan', 'None' o '<NA>' en NULL y limpia '.0' final."""
+    if expr == "NULL":
+        return "NULL"
     return (
         f"CASE WHEN UPPER(TRIM(COALESCE(TRY_CAST({expr} AS VARCHAR), ''))) "
         f"IN ('', 'NAN', 'NONE', 'NULL', '<NA>') THEN NULL "
         f"ELSE REGEXP_REPLACE(TRIM(TRY_CAST({expr} AS VARCHAR)), '\\.0$', '') END"
     )
+
+
+def _col_tiene_datos(con, col_expr: str) -> bool:
+    if not col_expr or col_expr == "NULL":
+        return False
+    res = con.execute(
+        f"SELECT 1 FROM raw_lpc_source WHERE {_limpiar_sql(col_expr)} IS NOT NULL LIMIT 1"
+    ).fetchone()
+    return res is not None
 
 
 def _resolver_archivo_validacion(pais: str, iso2: str, ruta_manual: str = None) -> tuple:
@@ -34,6 +77,18 @@ def _resolver_archivo_validacion(pais: str, iso2: str, ruta_manual: str = None) 
         ext = os.path.splitext(ruta_manual)[1].lower()
         tipo = "PARQUET" if ext == ".parquet" else ("CSV" if ext == ".csv" else "EXCEL")
         return tipo, ruta_manual
+    if DIR_ENTRADA_FASE2 and os.path.isdir(DIR_ENTRADA_FASE2):
+        patrones_red = [
+            os.path.join(DIR_ENTRADA_FASE2, pais, "*.parquet"),
+            os.path.join(DIR_ENTRADA_FASE2, iso2, "*.parquet"),
+            os.path.join(DIR_ENTRADA_FASE2, f"*{iso2}*.parquet"),
+            os.path.join(DIR_ENTRADA_FASE2, f"*{pais}*.parquet"),
+        ]
+        for pat in patrones_red:
+            matches = [f for f in glob.glob(pat) if os.path.isfile(f) and not os.path.basename(f).startswith("~$")]
+            if matches:
+                matches.sort(key=os.path.getmtime, reverse=True)
+                return "PARQUET", matches[0]
 
     patrones_pq = [
         f"VALIDACION_LPC_{iso2}*ACTUALIZADO*.parquet",
@@ -81,6 +136,7 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
 
     con = duckdb.connect()
     con.execute("PRAGMA threads = 8; PRAGMA memory_limit = '14GB'; PRAGMA preserve_insertion_order = false;")
+    con.create_function("formatear_lpc_5", _formatear_lpc_5_digitos, ["VARCHAR"], "VARCHAR")
 
     # 2. Cargar catálogo de validación (Parquet directo en memoria / CSV / Excel respaldo)
     tipo_val, archivo_val = _resolver_archivo_validacion(pais, iso2, ruta_manual=ruta_validacion)
@@ -88,7 +144,13 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
 
     if tipo_val == "PARQUET":
         print(f"-> [DIRECTO EN MEMORIA] Parquet validación: {archivo_val}")
-        con.execute(f"CREATE OR REPLACE TABLE raw_lpc_source AS SELECT * FROM read_parquet('{val_sql}');")
+        try:
+            con.execute(f"CREATE OR REPLACE TABLE raw_lpc_source AS SELECT * FROM read_parquet('{val_sql}');")
+        except Exception:
+            df_red = pd.read_parquet(archivo_val)
+            con.register("df_red_t", df_red)
+            con.execute("CREATE OR REPLACE TABLE raw_lpc_source AS SELECT * FROM df_red_t;")
+            con.unregister("df_red_t")
     elif tipo_val == "CSV":
         print(f"-> Catálogo LPC (CSV respaldo): {archivo_val}")
         con.execute(f"CREATE OR REPLACE TABLE raw_lpc_source AS SELECT * FROM read_csv_auto('{val_sql}', all_varchar=true, header=true);")
@@ -102,7 +164,6 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
         con.unregister("df_lpc_t")
 
     info_lpc = con.execute("DESCRIBE SELECT * FROM raw_lpc_source").fetchall()
-    # Normalizar dobles espacios en nombres de columnas (ej. 'LPC- From OGRDs  loads')
     cols_lpc_norm = {re.sub(r"\s+", " ", row[0].strip().upper()): row[0] for row in info_lpc}
 
     def find_col(exact_list, partial_list=None, exclude_list=None):
@@ -131,18 +192,23 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
         (f'"{real}"' for k, real in cols_lpc_norm.items() if "DESC" in k and not any(x in k for x in ("GROUP", "DEPT", "SUPPLIER", "CAT"))),
         "NULL",
     )
-    # Blindado contra doble espacio y sin confundir con LPC sugerida/armonizada/final
     c_lpc = find_col(
         ["LPC- FROM OGRDS LOADS", "LPC - FROM OGRDS LOADS", "LPC_ORIGEN", "PC/LPC", "LPC", "CODIGO LPC"],
         ["OGRD", "LPC_ORIGEN", "PC/LPC"],
         exclude_list=["SUGER", "FINAL", "ARMON", "PROPUESTA", "EIM", "RECOMEND"],
     ) or "NULL"
     c_typ = find_col(["ITEM_TYPE", "ITEM TYPE", "ITEMTYPE"], ["ITEM_TYPE", "ITEM TYPE"]) or "NULL"
-    c_cat = find_col(
-        ["CATEGORIA_NIQ", "CATEGORIA NIQ", "NIQ_CATEGORY", "CATEGORIA CORRECTA", "CONSOLIDADO"],
-        ["CATEGORIA_NIQ", "CAT_NIQ"],
-        exclude_list=["MELI", "COMPLETA"],
-    ) or "NULL"
+
+    # Categoría NIQ: prioriza columna con datos reales (evita elegir una columna vacía)
+    c_cat = None
+    for cand in ("CATEGORIA_NIQ", "CATEGORIA NIQ", "NIQ_CATEGORY", "CATEGORIA CORRECTA", "CONSOLIDADO"):
+        c_try = find_col([cand])
+        if c_try and _col_tiene_datos(con, c_try):
+            c_cat = c_try
+            break
+    if not c_cat:
+        c_cat = find_col([], ["CATEGORIA_NIQ", "CAT_NIQ"], exclude_list=["MELI", "COMPLETA"]) or "NULL"
+
     c_pbc = find_col(
         ["EAN- FROM MELI", "EAN - FROM MELI", "EAN_FROM_MELI", "PREDICTED BARCODE", "PREDICTED_BARCODE", "BARCODE", "EAN"],
         ["BARCODE", "EAN"],
@@ -153,42 +219,134 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
         ["COMPLETA_MELI", "CATEGORIA_MELI", "DEPART"],
     ) or "NULL"
 
-    # 3 columnas de predicción de Edwin/Lili hacia duckdb_engine.py
-    c_lpc_sug = find_col(
+    # Columnas de propuesta (lógica fiel a norecup_2.py)
+    c_arm = find_col(
         ["LPC SUGERIDA_Y_NORMALIZADA", "LPC_SUGERIDA_Y_NORMALIZADA", "LPC_ARMONIZADA", "LPC ARMONIZADA", "LPC_EIM_RECOMENDADA"],
         ["ARMONIZADA", "SUGERIDA_Y_NORMALIZADA"],
     ) or "NULL"
-    c_lpc_fin = find_col(
+    c_prop = find_col(
         ["LPC_FINAL_SUGERIDA", "LPC FINAL SUGERIDA", "LPC_FINAL_PROPUESTA", "LPC FINAL PROPUESTA"],
         ["FINAL_PROPUESTA", "FINAL_SUGERIDA"],
     ) or "NULL"
+    c_prop_niq = find_col(
+        ["LPC_PROPUESTA_NIQ", "PROPUESTA NIQ", "PROPUESTA_NIQ"],
+        ["PROPUESTA NIQ", "PROPUESTA_NIQ"],
+    ) or "NULL"
+    c_resf = find_col(
+        ["RESULTADO_FINAL", "RESULTADO FINAL", "RESULTADO_AUTOMATIZACION", "RESULTADO AUTOMATIZACION"],
+        ["RESULTADO FINAL", "RESULTADO AUTOMATIZACION"],
+    ) or "NULL"
     c_st_rec = find_col(
-        ["STATUS_RECUPERADO", "STATUS RECUPERADO", "ESTATUS_RECUPERADO", "ESTATUS", "RESULTADO_FINAL"],
-        ["STATUS_RECUPERADO", "ESTATUS"],
+        ["STATUS_RECUPERADO", "STATUS RECUPERADO", "ESTATUS_RECUPERADO"],
+        ["STATUS_RECUPERADO", "ESTATUS_RECUPERADO"],
     ) or "NULL"
 
     if not c_sku:
         raise KeyError(f"No se encontró columna SKU en '{archivo_val}'. Columnas: {list(cols_lpc_norm.values())}")
 
-    print(f"   * Mapeo -> SKU={c_sku} | LPC_OGRDS={c_lpc} | CAT_NIQ={c_cat} | LPC_SUG={c_lpc_sug} | LPC_FIN={c_lpc_fin} | STATUS={c_st_rec}")
+    has_arm = _col_tiene_datos(con, c_arm)
+    has_prop = _col_tiene_datos(con, c_prop)
+    has_niq = _col_tiene_datos(con, c_prop_niq)
+    has_resf = _col_tiene_datos(con, c_resf)
 
-    # 3. Limpiar catálogo y construir índice único de llaves
+    if has_arm:
+        c_lili_raw = c_arm
+    elif has_prop:
+        c_lili_raw = c_prop
+    elif has_resf:
+        c_lili_raw = c_resf
+    else:
+        c_lili_raw = "NULL"
+
+    # Detección de STANDARD (idéntica a mask_std de norecup_2.py)
+    std_cols = []
+    for cand in ("ESTATUS", "STATUS"):
+        c_try = find_col([cand], exclude_list=["RECUPERADO", "AUTOCOD"])
+        if c_try and _col_tiene_datos(con, c_try):
+            std_cols.append(c_try)
+            break
+    if not std_cols:
+        for cand in ("HOJA", "FUENTE_PROPUESTA", "FUENTE PROPUESTA"):
+            c_try = find_col([cand])
+            if c_try and _col_tiene_datos(con, c_try):
+                std_cols.append(c_try)
+    if std_cols:
+        expr_es_std = " OR ".join(
+            f"CONTAINS(UPPER(TRIM(COALESCE(TRY_CAST({c} AS VARCHAR), ''))), 'STANDAR')" for c in std_cols
+        )
+    elif c_typ != "NULL":
+        expr_es_std = f"CONTAINS(UPPER(TRIM(COALESCE(TRY_CAST({c_typ} AS VARCHAR), ''))), 'STANDAR')"
+    else:
+        expr_es_std = "FALSE"
+
+    print(
+        f"   * Mapeo -> SKU={c_sku} | LPC_OGRDS={c_lpc} | CAT_NIQ={c_cat} | "
+        f"LPC_ARM={c_arm} | LPC_FIN={c_prop} | PROP_NIQ={c_prop_niq} | ST_REC={c_st_rec}"
+    )
+
+    has_arm_sql = "TRUE" if has_arm else "FALSE"
+    has_prop_sql = "TRUE" if has_prop else "FALSE"
+    has_niq_sql = "TRUE" if has_niq else "FALSE"
+
+    # 3. Limpiar catálogo, aplicar cascada norecup_2 y normalizar LPC a 5 dígitos
     con.execute(f"""
     CREATE OR REPLACE TABLE maestro_lpc_base AS
+    WITH prep AS (
+        SELECT
+            REGEXP_REPLACE(UPPER(COALESCE({_limpiar_sql(c_sku)}, '')), '[^0-9A-Z]', '', 'g') AS SKU_CLEAN,
+            {_limpiar_sql(c_cat)} AS CATEGORIA_NIQ,
+            {_limpiar_sql(c_pbc)} AS PREDICTED_BARCODE,
+            {_limpiar_sql(c_nan)} AS NANKEY,
+            {_limpiar_sql(c_dept)} AS DEPARTMENT_DESCRIPTION,
+            {_limpiar_sql(c_desc)} AS DESC_LPC,
+            {_limpiar_sql(c_lpc)} AS V_ORIG,
+            {_limpiar_sql(c_typ)} AS ITEM_TYPE,
+            {_limpiar_sql(c_lili_raw)} AS V_LILI,
+            {_limpiar_sql(c_prop)} AS V_PROP,
+            {_limpiar_sql(c_prop_niq)} AS V_NIQ,
+            {_limpiar_sql(c_st_rec)} AS V_ST_REC,
+            ({expr_es_std}) AS ES_STD
+        FROM raw_lpc_source
+        WHERE COALESCE({_limpiar_sql(c_sku)}, '') != ''
+    )
     SELECT
-        REGEXP_REPLACE(UPPER(COALESCE({_limpiar_sql(c_sku)}, '')), '[^0-9A-Z]', '', 'g') AS SKU_CLEAN,
-        {_limpiar_sql(c_cat)} AS CATEGORIA_NIQ,
-        {_limpiar_sql(c_pbc)} AS PREDICTED_BARCODE,
-        {_limpiar_sql(c_nan)} AS NANKEY,
-        {_limpiar_sql(c_dept)} AS DEPARTMENT_DESCRIPTION,
-        {_limpiar_sql(c_desc)} AS DESC_LPC,
-        {_limpiar_sql(c_lpc)} AS LPC,
-        {_limpiar_sql(c_typ)} AS ITEM_TYPE,
-        {_limpiar_sql(c_lpc_sug)} AS LPC_SUG_NORM,
-        {_limpiar_sql(c_lpc_fin)} AS LPC_FINAL_SUG,
-        {_limpiar_sql(c_st_rec)} AS STATUS_REC
-    FROM raw_lpc_source
-    WHERE COALESCE({_limpiar_sql(c_sku)}, '') != '';
+        SKU_CLEAN,
+        CATEGORIA_NIQ,
+        PREDICTED_BARCODE,
+        NANKEY,
+        DEPARTMENT_DESCRIPTION,
+        DESC_LPC,
+        NULLIF(formatear_lpc_5(V_ORIG), '') AS LPC,
+        ITEM_TYPE,
+        NULLIF(formatear_lpc_5(
+            CASE
+                WHEN ES_STD THEN
+                    CASE
+                        WHEN {has_arm_sql}  AND UPPER(COALESCE(V_LILI, '')) NOT IN {INVALIDOS_SQL} THEN V_LILI
+                        WHEN {has_niq_sql}  AND UPPER(COALESCE(V_NIQ,  '')) NOT IN {INVALIDOS_SQL} THEN V_NIQ
+                        WHEN {has_prop_sql} AND UPPER(COALESCE(V_LILI, '')) NOT IN {INVALIDOS_SQL} THEN V_LILI
+                        ELSE V_ORIG
+                    END
+                WHEN UPPER(COALESCE(V_LILI, '')) NOT IN {INVALIDOS_SQL} THEN V_LILI
+                ELSE V_ORIG
+            END
+        ), '') AS LPC_SUG_NORM,
+        COALESCE(V_PROP, V_LILI) AS LPC_FINAL_SUG,
+        COALESCE(
+            V_ST_REC,
+            CASE
+                WHEN ES_STD THEN
+                    CASE
+                        WHEN {has_arm_sql}  AND UPPER(COALESCE(V_LILI, '')) NOT IN {INVALIDOS_SQL} THEN 'LPC ARMONIZADA (STANDARD)'
+                        WHEN {has_niq_sql}  AND UPPER(COALESCE(V_NIQ,  '')) NOT IN {INVALIDOS_SQL} THEN 'PROPUESTA NIQ (STANDARD)'
+                        WHEN {has_prop_sql} AND UPPER(COALESCE(V_LILI, '')) NOT IN {INVALIDOS_SQL} THEN 'LPC FINAL PROPUESTA'
+                        ELSE 'CONSERVADO ORIGINAL'
+                    END
+                WHEN UPPER(COALESCE(V_LILI, '')) NOT IN {INVALIDOS_SQL} THEN 'LPC FINAL PROPUESTA'
+                ELSE 'CONSERVADO ORIGINAL'
+            END
+        ) AS STATUS_REC
+    FROM prep;
     """)
 
     con.execute("""
@@ -332,9 +490,9 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
             ) AS DEPARTMENT_DESCRIPTION,
             COALESCE(raw.NANKEY_ORACLE_OK, d1.NANKEY, d2.NANKEY, raw.NANKEY_ORACLE_RAW) AS NANKEY,
             raw.VTS_VALOR,
-            NULLIF(TRIM(COALESCE(d1.LPC, d2.LPC, raw.PC_ORACLE)), '') AS LPC,
+            NULLIF(formatear_lpc_5(COALESCE(d1.LPC, d2.LPC, raw.PC_ORACLE)), '') AS LPC,
             NULLIF(TRIM(COALESCE(d1.ITEM_TYPE, d2.ITEM_TYPE, raw.ITEM_TYPE_ORACLE)), '') AS ITEM_TYPE,
-            COALESCE(d1.LPC_SUG_NORM, d2.LPC_SUG_NORM, '') AS LPC_SUGERIDA_Y_NORMALIZADA,
+            COALESCE(formatear_lpc_5(COALESCE(d1.LPC_SUG_NORM, d2.LPC_SUG_NORM)), '') AS LPC_SUGERIDA_Y_NORMALIZADA,
             COALESCE(d1.LPC_FINAL_SUG, d2.LPC_FINAL_SUG, '') AS LPC_FINAL_SUGERIDA,
             COALESCE(d1.STATUS_REC, d2.STATUS_REC, '') AS STATUS_RECUPERADO
         FROM oracle_skus_unicos raw
@@ -356,12 +514,22 @@ def integrar_acv(pais: str = None, ruta_oracle: str = None, ruta_validacion: str
         FROM read_parquet('{archivo_salida}');
     """).fetchone()
 
+    muestra = [
+        r[0] for r in con.execute(f"""
+            SELECT DISTINCT LPC_SUGERIDA_Y_NORMALIZADA
+            FROM read_parquet('{archivo_salida}')
+            WHERE COALESCE(LPC_SUGERIDA_Y_NORMALIZADA, '') != ''
+            LIMIT 3
+        """).fetchall()
+    ]
+
     con.close()
     print(
         f"[ÉXITO INTEGRACIÓN] {archivo_salida}: {res[0]:,} SKUs únicos | "
         f"Con CAT_NIQ: {res[1]:,} ({res[1]/max(res[0],1)*100:.2f}%) | "
         f"Con LPC Sugerida: {res[2]:,} | Venta: ${res[3]:,.2f} ({time.time() - t0:.2f} s)"
     )
+    print(f"   * Muestra 5 dígitos: {muestra}")
     return archivo_salida
 
 

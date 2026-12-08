@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-ORQUESTADOR CLI SEMI-AUTOMÁTICO V3 (2 FASES + GATES + SNAPSHOT 90/90)
+ORQUESTADOR CLI SEMI-AUTOMÁTICO V3 (2 FASES + GATES + SNAPSHOT 90/90 + COMP 12WKS)
 - Fase 1 (Pre-Sam/Edwin): Extracción Oracle enriquecida -> Gate 1 (-1) -> Gate 2 (WKOLD vs WKNEW / 90-90) -> Nuevo RR29.
-- Fase 2 (Post-Sam/Edwin): Integrador directo (sin CSV) -> duckdb_engine (sagrado) -> Excel + Snapshot 90/90 + HTML.
+- Fase 2 (Post-Sam/Edwin): Integrador directo (sin CSV) -> duckdb_engine (sagrado) -> Excel + Snapshot 90/90 + Comp 12wks + HTML.
 """
 
 import glob
@@ -13,6 +13,7 @@ import duckdb
 
 import duckdb_engine
 import html_dashboard
+from comparativo_12wks import comparar_semana_vs_12wks
 from config import (
     BASE_OUT_DIR,
     DIR_HISTORIAL_ORACLE,
@@ -178,7 +179,7 @@ def ejecutar_fase_1():
 
 
 # =============================================================================
-# FASE 2: POST-SAM / EDWIN -> INTEGRADOR + DUCKDB (SAGRADO) + EXCEL + HTML
+# FASE 2: POST-SAM / EDWIN -> INTEGRADOR + DUCKDB (SAGRADO) + EXCEL + COMP12 + HTML
 # =============================================================================
 def ejecutar_fase_2():
     os.makedirs(BASE_OUT_DIR, exist_ok=True)
@@ -191,6 +192,15 @@ def ejecutar_fase_2():
         ).strip().strip('"')
         if inp:
             ruta_val_manual = inp
+
+    correr_comp_12 = _pedir_si_no(
+        "¿Comparar contra base 12 semanas (WK35-WK46) al finalizar?",
+        default_no=False,
+    )
+    nivel_comp_12 = "90"
+    if correr_comp_12:
+        nv = input("Nivel del comparativo [90 / TOTAL | Enter = 90]: ").strip().upper()
+        nivel_comp_12 = nv if nv in ("90", "TOTAL") else "90"
 
     t_global = time.time()
     semanas_por_pais = {}
@@ -258,6 +268,15 @@ def ejecutar_fase_2():
         registrar_snapshot_90(pais, period_id, snap_path, out_excel)
         print(f"-> Snapshot 90/90 guardado para Gate 2 futuro: {snap_path}")
 
+        # 4.5) Comparativo semanal vs base 12 semanas usando engine.con en memoria
+        if correr_comp_12:
+            comparar_semana_vs_12wks(
+                pais=pais,
+                semana_tag=semana_tag,
+                nivel=nivel_comp_12,
+                con_vivo=engine.con,
+            )
+
         engine.close()
         semanas_por_pais[pais] = semana_tag
         paises_ok.append(pais)
@@ -272,6 +291,17 @@ def ejecutar_fase_2():
     print(f"FASE 2 FINALIZADA EN {time.time() - t_global:.1f}s | Países OK: {', '.join(paises_ok) or 'Ninguno'}")
     print("Siguiente paso manual: Pasar Excel a Sam (SOLD / NO SOLD) y enviar HTML.")
     print("=" * 85)
+
+
+# =============================================================================
+# COMPARATIVO STANDALONE VS 12 SEMANAS (WK35-WK46 2026)
+# =============================================================================
+def ejecutar_comparativo_12wks():
+    paises = _pedir_paises()
+    nv = input("Nivel del comparativo [90 / TOTAL | Enter = 90]: ").strip().upper()
+    nivel = nv if nv in ("90", "TOTAL") else "90"
+    for p in paises:
+        comparar_semana_vs_12wks(pais=p, nivel=nivel)
 
 
 # =============================================================================
@@ -310,8 +340,9 @@ def run_pipeline():
         print(f"MELI ACV 90/90 TRIGGER — MENÚ OPERATIVO | Hoy: W{sem_cal} (P{pid_cal})")
         print("=" * 85)
         print("  [1] FASE 1 : Extracción Oracle (RAW+BUFF+XCODES+CHARS) + Gate 1 & Gate 2 -> Nuevo RR29")
-        print("  [2] FASE 2 : Post-Sam/Edwin (Integrador directo + ACV 90/90 + Excel + HTML)")
+        print("  [2] FASE 2 : Post-Sam/Edwin (Integrador directo + ACV 90/90 + Excel + Comp 12wks + HTML)")
         print("  [3] ESTADO : Ver trazabilidad de semanas aprobadas / Stand-By / Snapshots")
+        print("  [4] COMP12 : Comparar última semana procesada vs base WK35-WK46 (solo nuevos reales)")
         print("  [0] SALIR")
         print("=" * 85)
         op = input("Elige una opción: ").strip()
@@ -322,6 +353,8 @@ def run_pipeline():
             ejecutar_fase_2()
         elif op == "3":
             mostrar_estado()
+        elif op == "4":
+            ejecutar_comparativo_12wks()
         elif op == "0":
             print("Saliendo.")
             break

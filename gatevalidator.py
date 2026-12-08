@@ -6,7 +6,7 @@ VALIDADOR DE GATES DE FASE 1 (CIRCUIT BREAKERS)
           + verificación contra el 90/90 de la semana anterior (Snapshot Parquet o Calamine).
 - Si ambos gates pasan: exporta el archivo Nuevo RR29 (Parquet + CSV opcional) para Sam.
 """
-
+import shutil
 import csv
 import os
 import re
@@ -404,8 +404,8 @@ def ejecutar_gates_fase1(
                     print(f"[GATE 2 - OK] {n_var_tot:,} anomalías detectadas pero 0 pertenecen al 90/90 previo.")
                     print(f"  -> Reporte semanal  : {os.path.abspath(ruta_rep_g2)}")
                     print(f"  -> Acumulado país   : {os.path.abspath(ruta_acum_g2)}", flush=True)
-    # =========================================================================
-    # EXPORTACIÓN DEL NUEVO RR29 (ÚNICAMENTE CSV CON ENCABEZADOS RR29)
+   # =========================================================================
+    # EXPORTACIÓN DEL NUEVO RR29 (LOCAL TEMP -> COPIA EN BLOQUES 4MB A RED)
     # =========================================================================
     iso2 = MAPA_PAIS_COMPLETO.get(pais, {}).get("iso2", pais[:2])
     mapa_nombre_pais = {
@@ -415,27 +415,42 @@ def ejecutar_gates_fase1(
     country_rr29 = mapa_nombre_pais.get(iso2, pais)
     proc_grp_desc = f"MELI 1P 3P ({iso2})"
 
-    out_rr29_csv = ruta_nuevo_rr29(pais, period_id, ext="csv")
-    out_csv_sql = out_rr29_csv.replace("\\", "/")
-    con.execute(f"""
-        COPY (
-            SELECT
-                UPC                                         AS "External Code",
-                NANKEY                                      AS "NAN Key",
-                '{country_rr29}'                            AS "Country",
-                COALESCE(ID_CADENA, '')                     AS "Processing Group Code",
-                '{proc_grp_desc}'                           AS "Processing Group Description",
-                COALESCE(PC, '')                            AS "PC/LPC",
-                COALESCE(AC_CREFDESCRIPTION, '')            AS "Best External Description",
-                COALESCE(AC_CREFDEPTCODE, '')               AS "Department Code",
-                COALESCE(AC_CREFDEPTDESCRIPTION, '')        AS "Department Description",
-                ''                                          AS "Supplier Description",
-                ROUND(VTS_VALOR / NULLIF(UNIDADES, 0), 2)   AS "Price",
-                COALESCE(EAN_FROM_MELI, '')                 AS "Predicted Barcode",
-                ITEM_TYPE                                   AS "Item Type"
-            FROM read_parquet('{wknew_sql}')
-        ) TO '{out_csv_sql}' (HEADER, DELIMITER ',');
-    """)
+    print("-> [RR29 1/3] Generando CSV temporal en disco local...", flush=True)
+    fd_tmp, tmp_csv = tempfile.mkstemp(suffix=".csv")
+    os.close(fd_tmp)
+    tmp_csv_sql = tmp_csv.replace("\\", "/")
+
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT
+                    UPC                                         AS "External Code",
+                    NANKEY                                      AS "NAN Key",
+                    '{country_rr29}'                            AS "Country",
+                    COALESCE(ID_CADENA, '')                     AS "Processing Group Code",
+                    '{proc_grp_desc}'                           AS "Processing Group Description",
+                    COALESCE(PC, '')                            AS "PC/LPC",
+                    COALESCE(AC_CREFDESCRIPTION, '')            AS "Best External Description",
+                    COALESCE(AC_CREFDEPTCODE, '')               AS "Department Code",
+                    COALESCE(AC_CREFDEPTDESCRIPTION, '')        AS "Department Description",
+                    ''                                          AS "Supplier Description",
+                    ROUND(VTS_VALOR / NULLIF(UNIDADES, 0), 2)   AS "Price",
+                    COALESCE(EAN_FROM_MELI, '')                 AS "Predicted Barcode",
+                    ITEM_TYPE                                   AS "Item Type"
+                FROM read_parquet('{wknew_sql}')
+            ) TO '{tmp_csv_sql}' (HEADER, DELIMITER ',');
+        """)
+        tam_mb = os.path.getsize(tmp_csv) / (1024 * 1024)
+        print(f"-> [RR29 2/3] CSV listo ({tam_mb:.2f} MB). Subiendo a servidor...", flush=True)
+
+        out_rr29_csv = ruta_nuevo_rr29(pais, period_id, ext="csv")
+        t_cp = time.time()
+        with open(tmp_csv, "rb") as f_src, open(out_rr29_csv, "wb") as f_dst:
+            shutil.copyfileobj(f_src, f_dst, length=4 * 1024 * 1024)
+        print(f"-> [RR29 3/3] Subido en {time.time() - t_cp:.2f}s -> {out_rr29_csv}", flush=True)
+    finally:
+        if os.path.exists(tmp_csv):
+            os.remove(tmp_csv)
     con.close()
 
     registrar_fase1(

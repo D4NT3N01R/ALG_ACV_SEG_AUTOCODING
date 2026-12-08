@@ -7,17 +7,27 @@ from datetime import date
 PAISES = ["PER"]
 
 # 2. Rutas de salida y plantilla base de entrada
-BASE_OUT_DIR = "PONDERACION_SALIDA"
+# 2. Rutas de salida y servidor compartido (VM)
+USAR_SERVIDOR_RED = True
+ROOT_BAU_RED = r"\\10.7.75.72\NEWPlat\Data RAW PC146 Perecederos\BAU MELI"
+
+if USAR_SERVIDOR_RED:
+    BASE_OUT_DIR      = os.path.join(ROOT_BAU_RED, "PONDERACION_SALIDA")
+    DIR_NUEVO_RR29    = os.path.join(ROOT_BAU_RED, "SALIDA_NUEVO_RR29")
+    DIR_ENTRADA_FASE2 = os.path.join(ROOT_BAU_RED, "PREDICCION_CAT_CORREGIDA")
+else:
+    BASE_OUT_DIR      = "PONDERACION_SALIDA"
+    DIR_NUEVO_RR29    = "SALIDA_NUEVO_RR29"
+    DIR_ENTRADA_FASE2 = "."
+
 FILE_INPUT_PARQUET = "base_balanceo_acv.parquet"
 
-# Carpetas de trazabilidad semanal (Fase 1 / Gates / Snapshots 90-90)
-DIR_HISTORIAL_ORACLE = "HISTORIAL_ORACLE"   # Parquets crudos enriquecidos por país y NC_PERIODID
-DIR_NUEVO_RR29       = "SALIDA_NUEVO_RR29"  # Archivo aprobado de Fase 1 que suplanta al RR29 (para Sam)
-DIR_GATES_REPORTES   = "GATES_REPORTES"     # Evidencias de bloqueos (Gate 1: -1 | Gate 2: Anomalías 90/90)
-DIR_SNAPSHOTS_90     = "SNAPSHOTS_90"       # Snapshots ligeros del 90/90 para validación instantánea en Gate 2
+# Carpetas locales de trabajo interno y trazabilidad (sin DIR_NUEVO_RR29 aquí)
+DIR_HISTORIAL_ORACLE = "HISTORIAL_ORACLE"
+DIR_GATES_REPORTES   = "GATES_REPORTES"
+DIR_SNAPSHOTS_90     = "SNAPSHOTS_90"
 FILE_ESTADO_PIPELINE = "estado_pipeline.json"
-CACHE_CHARS_DIR      = "CACHE_ORACLE"       # Caché local NANKEY -> (PC, CATEGORIA) por país
-
+CACHE_CHARS_DIR      = "CACHE_ORACLE"
 # 3. Insumos de Auditoría LPC (Jimena / Eber)
 FILE_LPC_REF     = "LPC_MELI_7_PAISES.xlsx"
 FILE_PHARMA      = "CATEGORIAS PHARMA BR, COL Y MEX.xlsx"
@@ -59,8 +69,8 @@ USAR_RANGO_SEMANAS = False
 SEMANA_INICIO = 87
 SEMANA_FIN = TOTAL_SEMANAS_META
 
-ORACLE_USER     = "SIRVALREAD_BR"
-ORACLE_PASSWORD = "rKm6DG2h"
+ORACLE_USER     = "SIRVALREAD_DO"
+ORACLE_PASSWORD = "VXwLP1GS"
 ORACLE_HOST     = "orasirplc01scan.enterprisenet.org"
 ORACLE_PORT     = 1521
 ORACLE_SERVICE  = "SIRPLC01"

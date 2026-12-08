@@ -449,6 +449,10 @@ def extraer_datos_oracle(
                 CAST(CATEGORIA AS VARCHAR) AS CATEGORIA,
                 CASE
                     WHEN REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^[0-9]+')
+                     AND NOT REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^(99999|00000)\b')
+                     AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%CONSOLIDADO%'
+                     AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%OUT MARKET%'
+                     AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%(OUT)%'
                         THEN 'Standard'
                     ELSE 'Consolidated'
                 END AS ITEM_TYPE
