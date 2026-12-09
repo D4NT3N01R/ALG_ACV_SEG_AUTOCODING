@@ -32,6 +32,7 @@ from config import (
     USAR_RANGO_SEMANAS,
     periodo_a_semana,
     semana_a_periodo,
+    etiqueta_semana_anual,
 )
 from state_manager import asegurar_directorios, ruta_parquet_semanal
 
@@ -490,11 +491,14 @@ def extraer_datos_oracle(
     filas, sems, max_p, min_p, neg_ini, resc_x, neg_fin, vta_tot = stats
     sem_activa = periodo_a_semana(int(max_p))
 
-    if solo_ultima_semana:
-        tag_modo = f"W{sem_activa}_P{int(max_p)}"
+    sem_activa = periodo_a_semana(int(max_p))
+    tag_activa = etiqueta_semana_anual(int(max_p))
+
+    if solo_ultima_semana or int(min_p) == int(max_p):
+        tag_modo = f"{tag_activa}_P{int(max_p)}"
     else:
-        sem_min = periodo_a_semana(int(min_p))
-        tag_modo = f"W{sem_min}-W{sem_activa}_P{int(max_p)}"
+        tag_min = etiqueta_semana_anual(int(min_p))
+        tag_modo = f"{tag_min}-{tag_activa}_P{int(max_p)}"
 
     ruta_versionada = ruta_parquet_semanal(pais_cod, int(max_p), tag_modo=tag_modo)
     ruta_v_sql = ruta_versionada.replace("\\", "/")

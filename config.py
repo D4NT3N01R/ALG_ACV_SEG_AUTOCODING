@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """CONFIGURACIÓN PIPELINE UNIFICADO: BALANCEO ACV + AUDITORÍA AUTOCODING (V3 ALPHA)"""
 import os
-from datetime import date
+from datetime import date, timedelta
 
 # 1. Territorios por defecto (el menú CLI de main.py permite sobreescribirlos en caliente)
 PAISES = ["PER"]
@@ -58,6 +58,16 @@ def semana_a_periodo(sem_num: int) -> int:
 
 def periodo_a_semana(period_id: int) -> int:
     return int(period_id) - PERIODO_ANCLA_W1 + 1
+def periodo_a_anio_semana(period_id: int) -> tuple:
+    """Convierte NC_PERIODID a (anio, semana_anual) según calendario ISO/Nielsen (ej. 2446 -> (2026, 47))."""
+    fecha_sem = FECHA_ANCLA_W1 + timedelta(days=(int(period_id) - PERIODO_ANCLA_W1) * 7)
+    iso = fecha_sem.isocalendar()
+    return int(iso[0]), int(iso[1])
+
+def etiqueta_semana_anual(period_id: int) -> str:
+    """Devuelve la etiqueta anual para nombres de archivo (ej. 2446 -> 'W47', 2447 -> 'W48', 2400 -> 'W01')."""
+    _, sem_anual = periodo_a_anio_semana(period_id)
+    return f"W{sem_anual:02d}"
 
 # 6. Conexión Oracle y parámetros de ventana (Defaults — modificables desde consola)
 ENABLE_ORACLE = True

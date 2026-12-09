@@ -22,7 +22,7 @@ UMBRAL_SIMILITUD_GATE2 = 0.90  # >= 90% se considera variación menor del mismo 
 
 
 
-from config import periodo_a_semana, DIR_GATES_REPORTES, MAPA_PAIS_COMPLETO
+from config import periodo_a_semana, DIR_GATES_REPORTES, MAPA_PAIS_COMPLETO, etiqueta_semana_anual
 from state_manager import (
     obtener_referencia_90_anterior,
     obtener_wkold_para_comparar,
@@ -171,8 +171,8 @@ def _actualizar_acumulado_gate2(con, pais: str, p_old: int, p_new: int) -> str:
     os.makedirs(os.path.dirname(ruta_acum), exist_ok=True)
     acum_sql = ruta_acum.replace("\\", "/")
 
-    sem_old = f"W{periodo_a_semana(p_old)}"
-    sem_new = f"W{periodo_a_semana(p_new)}"
+    sem_old = etiqueta_semana_anual(p_old)
+    sem_new = etiqueta_semana_anual(p_new)
     fecha_hoy = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     con.execute(f"""
@@ -221,7 +221,7 @@ def ejecutar_gates_fase1(
     wknew_sql = ruta_wknew.replace("\\", "/")
 
     print("\n" + "=" * 85)
-    print(f"VALIDACIÓN DE GATES FASE 1: {pais} | W{sem_new} (P{period_id})")
+    print(f"VALIDACIÓN DE GATES FASE 1: {pais} | {sem_new} (P{period_id})")
     print("=" * 85, flush=True)
 
     con = duckdb.connect()
@@ -280,9 +280,9 @@ def ejecutar_gates_fase1(
         print("[GATE 2 - LÍNEA BASE] No existe WKOLD previo en historial para este país. Se aprueba como base inicial.", flush=True)
     else:
         p_old = int(wkold_info["period_id"])
-        sem_old = periodo_a_semana(p_old)
+        sem_old = etiqueta_semana_anual(p_old)
         wkold_sql = wkold_info["ruta_parquet"].replace("\\", "/")
-        print(f"-> [GATE 2] Comparando WKOLD W{sem_old} (P{p_old}) vs WKNEW W{sem_new} (P{period_id}) [Umbral desc >= {UMBRAL_SIMILITUD_GATE2*100:.0f}%]...", flush=True)
+        print(f"-> [GATE 2] Comparando WKOLD {sem_old} (P{p_old}) vs WKNEW {sem_new} (P{period_id}) [Umbral desc >= {UMBRAL_SIMILITUD_GATE2*100:.0f}%]...", flush=True)
 
         expr_k = EXPR_KEY_SKU.format(col="UPC")
         expr_d = EXPR_NORM_DESC.format(col="AC_CREFDESCRIPTION")
