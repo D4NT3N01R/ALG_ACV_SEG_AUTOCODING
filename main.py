@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-ORQUESTADOR CLI SEMI-AUTOMÁTICO V3 (2 FASES + GATES + SNAPSHOT 90/90 + COMP 12WKS)
+ORQUESTADOR CLI SEMI-AUTOMÁTICO V3 (2 FASES + GATES + RECUPERADOR GATE 1 + SNAPSHOT 90/90 + COMP MASTER 90/90)
 - Fase 1 (Pre-Sam/Edwin): Extracción Oracle enriquecida -> Gate 1 (-1) -> Gate 2 (WKOLD vs WKNEW / 90-90) -> Nuevo RR29.
-- Fase 2 (Post-Sam/Edwin): Integrador directo (sin CSV) -> duckdb_engine (sagrado) -> Excel + Snapshot 90/90 + Comp 12wks + HTML.
+- Fase 2 (Post-Sam/Edwin): Selector de semana local -> Integrador directo -> duckdb_engine -> Excel + Snapshot 90/90 + Comp Master + HTML.
+- Recuperador Gate 1: Inyecta NANKEYs editados desde el servidor por país elegido y exporta el Nuevo RR29.
 """
 
 import glob
@@ -22,12 +23,14 @@ from config import (
     SEMANA_INICIO,
     TOTAL_SEMANAS_META,
     calcular_semana_calendario,
+    etiqueta_semana_anual,
     periodo_a_semana,
 )
 from duckdb_engine import ACVDataEngine
 from excel_builder import ExcelReportBuilder
 from ext_oracle_data import extraer_datos_oracle
 from integradoracv import integrar_acv
+from recuperador_gate1 import recuperar_gate1_paises
 from state_manager import (
     asegurar_directorios,
     cargar_estado,
@@ -68,43 +71,78 @@ def _pedir_si_no(prompt: str, default_no: bool = True) -> bool:
     return val in ("S", "SI", "Y", "YES")
 
 
-def _buscar_ultimo_parquet_local(pais: str) -> tuple:
-    """Devuelve (period_id, ruta_parquet) del último archivo en HISTORIAL_ORACLE/{PAIS}."""
+def _listar_parquets_pais(pais: str) -> list[tuple]:
+    """
+    Lista los Parquets disponibles en HISTORIAL_ORACLE/{PAIS} deduplicados por period_id
+    (conservando el archivo más reciente de cada periodo), ordenados del más nuevo al más viejo.
+    Retorna lista de (period_id, ruta_parquet).
+    """
     patron = os.path.join(DIR_HISTORIAL_ORACLE, pais, f"raw_{pais}_*_P*.parquet")
-    candidatos = glob.glob(patron)
-    if not candidatos:
-        return None, None
-
-    def _key(f):
+    por_periodo = {}
+    for f in glob.glob(patron):
+        if not os.path.isfile(f):
+            continue
         m = re.search(r"_P(\d{4})", os.path.basename(f), re.IGNORECASE)
-        pid = int(m.group(1)) if m else -1
-        return (pid, os.path.getmtime(f))
+        if not m:
+            continue
+        pid = int(m.group(1))
+        mtime = os.path.getmtime(f)
+        if pid not in por_periodo or mtime > por_periodo[pid][0]:
+            por_periodo[pid] = (mtime, f)
 
-    candidatos.sort(key=_key, reverse=True)
-    ruta = candidatos[0]
-    m = re.search(r"_P(\d{4})", os.path.basename(ruta), re.IGNORECASE)
-    return (int(m.group(1)) if m else None), ruta
+    return [(pid, por_periodo[pid][1]) for pid in sorted(por_periodo.keys(), reverse=True)]
 
 
-def _resolver_periodo_fase2(pais: str, ruta_oracle: str) -> tuple:
-    """Resuelve (semana_num, period_id) para nombrar entregables y guardar snapshot 90/90."""
-    estado = cargar_estado().get(pais, {})
-    aprob = estado.get("ultima_aprobada_fase1") or estado.get("ultima_ejecucion_fase1")
-    if aprob and aprob.get("period_id"):
-        pid = int(aprob["period_id"])
-        return periodo_a_semana(pid), pid
+def _buscar_ultimo_parquet_local(pais: str) -> tuple:
+    lista = _listar_parquets_pais(pais)
+    if not lista:
+        return None, None
+    return lista[0]
 
-    if os.path.exists(ruta_oracle):
+
+def _seleccionar_semana_fase2(pais: str) -> tuple:
+    """
+    Muestra las semanas disponibles en HISTORIAL_ORACLE/{PAIS} para que el usuario elija
+    sin tener que editar estado_pipeline.json.
+    Retorna (period_id, semana_tag, ruta_oracle) o (None, None, None) si cancela/no hay archivos.
+    """
+    estado_p = cargar_estado().get(pais, {})
+    aprob = estado_p.get("ultima_aprobada_fase1") or {}
+    pid_aprob = int(aprob["period_id"]) if aprob.get("period_id") else None
+
+    opciones = _listar_parquets_pais(pais)
+
+    legacy = f"extraccionoracle{pais}.parquet"
+    if not opciones and os.path.exists(legacy):
         c = duckdb.connect()
         try:
-            p_max = c.execute(f"SELECT MAX(PERIODOS) FROM read_parquet('{ruta_oracle}')").fetchone()[0]
-            if p_max:
-                pid = int(p_max)
-                return periodo_a_semana(pid), pid
+            p_max = c.execute(f"SELECT MAX(PERIODOS) FROM read_parquet('{legacy}')").fetchone()[0]
         finally:
             c.close()
-    sem_cal, pid_cal = calcular_semana_calendario()
-    return sem_cal, pid_cal
+        pid = int(p_max) if p_max else calcular_semana_calendario()[1]
+        opciones = [(pid, legacy)]
+
+    if not opciones:
+        print(f"[OMITIDO {pais}] No se encontraron Parquets en {DIR_HISTORIAL_ORACLE}/{pais} ni '{legacy}'.")
+        return None, None, None
+
+    print(f"\nSemanas disponibles para {pais}:")
+    idx_default = 1
+    for i, (pid, ruta) in enumerate(opciones, 1):
+        tag_anual = etiqueta_semana_anual(pid)
+        sem_corr = periodo_a_semana(pid)
+        marca = "  <-- Última aprobada" if pid == pid_aprob else ""
+        if pid == pid_aprob:
+            idx_default = i
+        print(f"  [{i}] {tag_anual} (W{sem_corr} / P{pid}) | {os.path.basename(ruta)}{marca}")
+
+    sel = input(f"Elige semana para {pais} [Enter = {idx_default} | 0 = omitir]: ").strip()
+    if sel == "0":
+        return None, None, None
+
+    idx_elegido = int(sel) if (sel.isdigit() and 1 <= int(sel) <= len(opciones)) else idx_default
+    pid_sel, ruta_sel = opciones[idx_elegido - 1]
+    return pid_sel, etiqueta_semana_anual(pid_sel), ruta_sel
 
 
 # =============================================================================
@@ -168,7 +206,7 @@ def ejecutar_fase_1():
             period_id=pid,
             ruta_wknew=ruta_pq,
         )
-        resumen.append((pais, estatus, f"W{periodo_a_semana(pid)} (P{pid})"))
+        resumen.append((pais, estatus, f"{etiqueta_semana_anual(pid)} (P{pid})"))
 
     print("\n" + "=" * 85)
     print(f"RESUMEN FASE 1 ({time.time() - t0:.1f}s)")
@@ -179,28 +217,54 @@ def ejecutar_fase_1():
 
 
 # =============================================================================
-# FASE 2: POST-SAM / EDWIN -> INTEGRADOR + DUCKDB (SAGRADO) + EXCEL + COMP12 + HTML
+# RECUPERADOR GATE 1 (POR PAÍS ELEGIDO -> INYECTA NANKEYS + EXPORTA RR29)
+# =============================================================================
+def ejecutar_recuperador_gate1():
+    estado = cargar_estado()
+    en_standby = [
+        f"{p} ({etiqueta_semana_anual(d['ultima_ejecucion_fase1']['period_id'])} / P{d['ultima_ejecucion_fase1']['period_id']})"
+        for p, d in sorted(estado.items())
+        if isinstance(d, dict) and (d.get("ultima_ejecucion_fase1") or {}).get("estatus") == "STAND_BY_GATE1"
+    ]
+
+    print("\n--- RECUPERADOR GATE 1 (SERVIDOR -> ORACLE CHARS -> NUEVO RR29) ---")
+    if en_standby:
+        print(f"  En STAND_BY_GATE1: {', '.join(en_standby)}")
+    else:
+        print("  (Ningún país marcado en STAND_BY_GATE1 actualmente en estado_pipeline.json)")
+
+    raw = input("País(es) a recuperar (ej: PER o ARG,URY) [Enter = volver]: ").strip().upper()
+    if not raw:
+        return
+
+    paises = [p.strip() for p in raw.replace(" ", ",").split(",") if p.strip()]
+    t0 = time.time()
+    resultados = recuperar_gate1_paises(paises)
+
+    if resultados:
+        print("\n" + "=" * 85)
+        print(f"RESUMEN RECUPERACIÓN GATE 1 ({time.time() - t0:.1f}s)")
+        print("=" * 85)
+        for p, per, est in resultados:
+            print(f"  * {p:<4} | {per:<8} | {est}")
+        print("=" * 85)
+
+
+# =============================================================================
+# FASE 2: POST-SAM / EDWIN -> INTEGRADOR + DUCKDB (SAGRADO) + EXCEL + COMP + HTML
 # =============================================================================
 def ejecutar_fase_2():
     os.makedirs(BASE_OUT_DIR, exist_ok=True)
     paises = _pedir_paises()
 
-    ruta_val_manual = None
-    if len(paises) == 1:
-        inp = input(
-            f"Ruta manual del Parquet de validación para {paises[0]} [Enter = auto-detectar]: "
-        ).strip().strip('"')
-        if inp:
-            ruta_val_manual = inp
-
-    correr_comp_12 = _pedir_si_no(
-        "¿Comparar contra base 12 semanas (WK35-WK46) al finalizar?",
+    correr_comp = _pedir_si_no(
+        "¿Comparar contra Master 90/90 histórico (nuevos reales) al finalizar?",
         default_no=False,
     )
-    nivel_comp_12 = "90"
-    if correr_comp_12:
+    nivel_comp = "90"
+    if correr_comp:
         nv = input("Nivel del comparativo [90 / TOTAL | Enter = 90]: ").strip().upper()
-        nivel_comp_12 = nv if nv in ("90", "TOTAL") else "90"
+        nivel_comp = nv if nv in ("90", "TOTAL") else "90"
 
     t_global = time.time()
     semanas_por_pais = {}
@@ -211,14 +275,13 @@ def ejecutar_fase_2():
         asegurar_directorios(pais)
         print(f"\n[{idx}/{len(paises)}] === FASE 2 (ACV 90/90): {pais} ===")
 
-        ruta_oracle = f"extraccionoracle{pais}.parquet"
-        estado_p = cargar_estado().get(pais, {})
-        aprob = estado_p.get("ultima_aprobada_fase1")
-        if aprob and aprob.get("ruta_parquet") and os.path.exists(aprob["ruta_parquet"]):
-            ruta_oracle = aprob["ruta_parquet"]
+        period_id, semana_tag, ruta_oracle = _seleccionar_semana_fase2(pais)
+        if not ruta_oracle:
+            continue
 
-        sem_num, period_id = _resolver_periodo_fase2(pais, ruta_oracle)
-        semana_tag = f"W{sem_num}"
+        ruta_val_manual = input(
+            f"Ruta manual del Parquet de validación para {pais} {semana_tag} [Enter = auto-detectar]: "
+        ).strip().strip('"').strip("'") or None
 
         # 1) Integrador directo (sin CSV intermedio)
         try:
@@ -238,7 +301,7 @@ def ejecutar_fase_2():
         engine.procesar_catalogo()
         engine.procesar_auditoria_lpc()
 
-        # 3) Exportación Excel (3 columns)
+        # 3) Exportación Excel
         out_excel = os.path.join(
             BASE_OUT_DIR,
             f"MELI_{pais}_Auditoria_Autocoding_Final_{semana_tag}.xlsx",
@@ -268,19 +331,20 @@ def ejecutar_fase_2():
         registrar_snapshot_90(pais, period_id, snap_path, out_excel)
         print(f"-> Snapshot 90/90 guardado para Gate 2 futuro: {snap_path}")
 
-        # 4.5) Comparativo semanal vs base 12 semanas usando engine.con en memoria
-        if correr_comp_12:
+        # 4.5) Comparativo acumulativo contra Master 90/90 en memoria
+        if correr_comp:
             comparar_semana_vs_12wks(
                 pais=pais,
                 semana_tag=semana_tag,
-                nivel=nivel_comp_12,
+                nivel=nivel_comp,
                 con_vivo=engine.con,
+                period_id=period_id,
             )
 
         engine.close()
         semanas_por_pais[pais] = semana_tag
         paises_ok.append(pais)
-        print(f"-> [OK] {pais} completado en {time.time() - t_pais:.1f}s")
+        print(f"-> [OK] {pais} ({semana_tag}) completado en {time.time() - t_pais:.1f}s")
 
     # 5) Dashboard HTML solo para los países completados en esta corrida
     if paises_ok:
@@ -294,14 +358,21 @@ def ejecutar_fase_2():
 
 
 # =============================================================================
-# COMPARATIVO STANDALONE VS 12 SEMANAS (WK35-WK46 2026)
+# COMPARATIVO STANDALONE CONTRA MASTER 90/90 (POR SEMANA(S) ELEGIDAS)
 # =============================================================================
 def ejecutar_comparativo_12wks():
     paises = _pedir_paises()
+    raw_s = input(
+        "Semana(s) a comparar (ej: W47 | W47,W48,W49 | Enter = última disponible): "
+    ).strip().upper()
+    semanas = [s.strip() for s in raw_s.replace(" ", ",").split(",") if s.strip()] if raw_s else [None]
+
     nv = input("Nivel del comparativo [90 / TOTAL | Enter = 90]: ").strip().upper()
     nivel = nv if nv in ("90", "TOTAL") else "90"
+
     for p in paises:
-        comparar_semana_vs_12wks(pais=p, nivel=nivel)
+        for sem in semanas:
+            comparar_semana_vs_12wks(pais=p, semana_tag=sem, nivel=nivel)
 
 
 # =============================================================================
@@ -339,10 +410,11 @@ def run_pipeline():
         print("\n" + "=" * 85)
         print(f"MELI ACV 90/90 TRIGGER — MENÚ OPERATIVO | Hoy: W{sem_cal} (P{pid_cal})")
         print("=" * 85)
-        print("  [1] FASE 1 : Extracción Oracle (RAW+BUFF+XCODES+CHARS) + Gate 1 & Gate 2 -> Nuevo RR29")
-        print("  [2] FASE 2 : Post-Sam/Edwin (Integrador directo + ACV 90/90 + Excel + Comp 12wks + HTML)")
-        print("  [3] ESTADO : Ver trazabilidad de semanas aprobadas / Stand-By / Snapshots")
-        print("  [4] COMP12 : Comparar última semana procesada vs base WK35-WK46 (solo nuevos reales)")
+        print("  [1] FASE 1    : Extracción Oracle (RAW+BUFF+XCODES+CHARS) + Gate 1 & Gate 2 -> Nuevo RR29")
+        print("  [2] FASE 2    : Post-Sam/Edwin (Elegir semana + Integrador + ACV 90/90 + Excel + HTML)")
+        print("  [3] ESTADO    : Ver trazabilidad de semanas aprobadas / Stand-By / Snapshots")
+        print("  [4] COMP 90   : Comparar semana(s) vs Master 90/90 histórico (solo nuevos reales)")
+        print("  [5] RECUPERAR : Recuperar Gate 1 desde servidor (por país) -> Nuevo RR29")
         print("  [0] SALIR")
         print("=" * 85)
         op = input("Elige una opción: ").strip()
@@ -355,6 +427,8 @@ def run_pipeline():
             mostrar_estado()
         elif op == "4":
             ejecutar_comparativo_12wks()
+        elif op == "5":
+            ejecutar_recuperador_gate1()
         elif op == "0":
             print("Saliendo.")
             break

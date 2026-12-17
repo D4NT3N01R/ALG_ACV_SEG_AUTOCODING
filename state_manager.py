@@ -23,6 +23,7 @@ from config import (
     FILE_ESTADO_PIPELINE,
     calcular_semana_calendario,
     periodo_a_semana,
+    etiqueta_semana_anual,
 )
 
 
@@ -62,15 +63,12 @@ def guardar_estado(estado: dict):
 
 
 def ruta_parquet_semanal(pais: str, period_id: int, tag_modo: str = None) -> str:
-    """
-    Genera nombre único y trazable por país, NC_PERIODID y fecha de ejecución.
-    Ej: HISTORIAL_ORACLE/CHI/raw_CHI_W99_P2446_20261202.parquet
-    """
+    """Ej: HISTORIAL_ORACLE/CHI/raw_CHI_W47_P2446_20261208.parquet"""
     p = pais.strip().upper()
     asegurar_directorios(p)
     hoy_str = datetime.now().strftime("%Y%m%d")
-    sem_num = periodo_a_semana(period_id)
-    sufijo = tag_modo if tag_modo else f"W{sem_num}_P{period_id}"
+    tag_w = etiqueta_semana_anual(period_id)
+    sufijo = tag_modo if tag_modo else f"{tag_w}_P{period_id}"
     return os.path.join(DIR_HISTORIAL_ORACLE, p, f"raw_{p}_{sufijo}_{hoy_str}.parquet")
 
 
@@ -78,24 +76,23 @@ def ruta_nuevo_rr29(pais: str, period_id: int, ext: str = "parquet") -> str:
     p = pais.strip().upper()
     asegurar_directorios(p)
     hoy_str = datetime.now().strftime("%Y%m%d")
-    sem_num = periodo_a_semana(period_id)
-    return os.path.join(DIR_NUEVO_RR29, p, f"RR29_BUFF_{p}_W{sem_num}_P{period_id}_{hoy_str}.{ext}")
+    tag_w = etiqueta_semana_anual(period_id)
+    return os.path.join(DIR_NUEVO_RR29, p, f"RR29_BUFF_{p}_{tag_w}_P{period_id}_{hoy_str}.{ext}")
 
 
 def ruta_reporte_gate(pais: str, period_id: int, gate_nombre: str, ext: str = "csv") -> str:
     p = pais.strip().upper()
     asegurar_directorios(p)
     hoy_str = datetime.now().strftime("%Y%m%d_%H%M")
-    sem_num = periodo_a_semana(period_id)
-    return os.path.join(DIR_GATES_REPORTES, p, f"{gate_nombre}_{p}_W{sem_num}_P{period_id}_{hoy_str}.{ext}")
+    tag_w = etiqueta_semana_anual(period_id)
+    return os.path.join(DIR_GATES_REPORTES, p, f"{gate_nombre}_{p}_{tag_w}_P{period_id}_{hoy_str}.{ext}")
 
 
 def ruta_snapshot_90(pais: str, period_id: int) -> str:
     p = pais.strip().upper()
     asegurar_directorios(p)
-    sem_num = periodo_a_semana(period_id)
-    return os.path.join(DIR_SNAPSHOTS_90, p, f"snapshot90_{p}_W{sem_num}_P{period_id}.parquet")
-
+    tag_w = etiqueta_semana_anual(period_id)
+    return os.path.join(DIR_SNAPSHOTS_90, p, f"snapshot90_{p}_{tag_w}_P{period_id}.parquet")
 
 def _extraer_period_de_nombre(ruta: str) -> int:
     m = re.search(r"_P(\d{4})", os.path.basename(ruta), re.IGNORECASE)
