@@ -2,7 +2,7 @@
 """
 ORQUESTADOR CLI SEMI-AUTOMÁTICO V3 (2 FASES + GATES + RECUPERADOR GATE 1 + SNAPSHOT 90/90 + COMP MASTER 90/90)
 - Fase 1 (Pre-Sam/Edwin): Extracción Oracle enriquecida -> Gate 1 (-1) -> Gate 2 (WKOLD vs WKNEW / 90-90) -> Nuevo RR29.
-- Fase 2 (Post-Sam/Edwin): Selector de semana local -> Integrador directo -> duckdb_engine -> Excel + Snapshot 90/90 + Comp Master + HTML.
+- Fase 2 (Post-Sam/Edwin): Selector de semana local -> Integrador directo -> duckdb_engine -> Excel + Snapshot 90/90 + Comp Master.
 - Recuperador Gate 1: Inyecta NANKEYs editados desde el servidor por país elegido y exporta el Nuevo RR29.
 """
 
@@ -13,7 +13,6 @@ import time
 import duckdb
 
 import duckdb_engine
-import html_dashboard
 from comparativo_12wks import comparar_semana_vs_12wks
 from config import (
     BASE_OUT_DIR,
@@ -29,6 +28,7 @@ from config import (
 from duckdb_engine import ACVDataEngine
 from excel_builder import ExcelReportBuilder
 from ext_oracle_data import extraer_datos_oracle
+from gatevalidator import ejecutar_gates_fase1
 from integradoracv import integrar_acv
 from recuperador_gate1 import recuperar_gate1_paises
 from state_manager import (
@@ -37,11 +37,6 @@ from state_manager import (
     registrar_snapshot_90,
     ruta_snapshot_90,
 )
-
-try:
-    from gatevalidator import ejecutar_gates_fase1
-except ImportError:
-    from gates_validator import ejecutar_gates_fase1
 
 TODOS_PAISES = ["ARG", "BRA", "CHI", "COL", "MEX", "PER", "URY"]
 
@@ -251,7 +246,7 @@ def ejecutar_recuperador_gate1():
 
 
 # =============================================================================
-# FASE 2: POST-SAM / EDWIN -> INTEGRADOR + DUCKDB (SAGRADO) + EXCEL + COMP + HTML
+# FASE 2: POST-SAM / EDWIN -> INTEGRADOR + DUCKDB (SAGRADO) + EXCEL + COMP
 # =============================================================================
 def ejecutar_fase_2():
     os.makedirs(BASE_OUT_DIR, exist_ok=True)
@@ -267,7 +262,6 @@ def ejecutar_fase_2():
         nivel_comp = nv if nv in ("90", "TOTAL") else "90"
 
     t_global = time.time()
-    semanas_por_pais = {}
     paises_ok = []
 
     for idx, pais in enumerate(paises, 1):
@@ -342,18 +336,12 @@ def ejecutar_fase_2():
             )
 
         engine.close()
-        semanas_por_pais[pais] = semana_tag
         paises_ok.append(pais)
         print(f"-> [OK] {pais} ({semana_tag}) completado en {time.time() - t_pais:.1f}s")
 
-    # 5) Dashboard HTML solo para los países completados en esta corrida
-    if paises_ok:
-        html_dashboard.PAISES = paises_ok
-        html_dashboard.generar_html_dashboard(mapa_semanas=semanas_por_pais)
-
     print("\n" + "=" * 85)
     print(f"FASE 2 FINALIZADA EN {time.time() - t_global:.1f}s | Países OK: {', '.join(paises_ok) or 'Ninguno'}")
-    print("Siguiente paso manual: Pasar Excel a Sam (SOLD / NO SOLD) y enviar HTML.")
+    print("Siguiente paso manual: Pasar Excel a Sam (SOLD / NO SOLD).")
     print("=" * 85)
 
 
@@ -411,7 +399,7 @@ def run_pipeline():
         print(f"MELI ACV 90/90 TRIGGER — MENÚ OPERATIVO | Hoy: W{sem_cal} (P{pid_cal})")
         print("=" * 85)
         print("  [1] FASE 1    : Extracción Oracle (RAW+BUFF+XCODES+CHARS) + Gate 1 & Gate 2 -> Nuevo RR29")
-        print("  [2] FASE 2    : Post-Sam/Edwin (Elegir semana + Integrador + ACV 90/90 + Excel + HTML)")
+        print("  [2] FASE 2    : Post-Sam/Edwin (Elegir semana + Integrador + ACV 90/90 + Excel)")
         print("  [3] ESTADO    : Ver trazabilidad de semanas aprobadas / Stand-By / Snapshots")
         print("  [4] COMP 90   : Comparar semana(s) vs Master 90/90 histórico (solo nuevos reales)")
         print("  [5] RECUPERAR : Recuperar Gate 1 desde servidor (por país) -> Nuevo RR29")
