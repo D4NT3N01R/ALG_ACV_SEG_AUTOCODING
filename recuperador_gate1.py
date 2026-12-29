@@ -227,9 +227,13 @@ def recuperar_pais(pais: str, info_f1: dict, cur) -> tuple:
     print(f"RECUPERACIÓN GATE 1: {pais} | P{period_id} ({esquema})")
     print(f"  -> Parquet Fase 1 : {ruta_pq}")
     print("=" * 85, flush=True)
-
     df_pq = pd.read_parquet(ruta_pq)
     df_pq["NANKEY"] = pd.to_numeric(df_pq["NANKEY"], errors="coerce").fillna(-1).astype("int64")
+    for col in ("PC", "CATEGORIA", "ITEM_TYPE"):
+        if col in df_pq.columns:
+            df_pq[col] = df_pq[col].astype("object")
+    if "RESCATADO_XCODES" in df_pq.columns:
+        df_pq["RESCATADO_XCODES"] = df_pq["RESCATADO_XCODES"].fillna(False).astype(bool)
     hubo_cambios = False
 
     try:
