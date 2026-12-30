@@ -77,10 +77,14 @@ pip install duckdb oracledb pandas pyarrow xlsxwriter python-calamine openpyxl
 | Carpeta | Uso |
 | :--- | :--- |
 | `SALIDA_NUEVO_RR29\{PAIS}\` | **Salida Fase 1 / Recuperador:** CSV del Nuevo RR29. |
-| `GATES_REPORTES\{PAIS}\` | **Entrada Recuperador `[5]`:** CSV/XLSX editado con `NANKEY` corregidos. |
 | `PREDICCION_CAT_CORREGIDA\` | **Entrada Fase 2:** `.parquet` con predicción y `CATEGORIA_NIQ`. |
 | `PONDERACION_SALIDA\` | **Salida Fase 2 / COMP 90:** Excels finales de auditoría y nuevos. |
 
+## 4.5. Ruta en local
+
+| `GATES_REPORTES\{PAIS}\` | **Entrada Recuperador `[5]`:** CSV/XLSX editado con `NANKEY` corregidos. |
+
+(si es la unica ruta en local, muevo los gates manualmente a la VM, me dio flojera jaja, perdon)
 ---
 
 ## 5. Scripts Esenciales
