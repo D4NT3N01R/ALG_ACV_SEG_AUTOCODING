@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 EXTRACTOR SEMANAL ENRIQUECIDO (ORACLE -> DUCKDB -> PARQUET)
-- Reutiliza HISTORIAL_ORACLE/{PAIS} o checkpoint local si la semana ya existe,
-  reintentando XCODES + CHARS automáticamente siempre que queden filas en NANKEY <= 0.
+- Reutiliza HISTORIAL_ORACLE/{PAIS} o checkpoint local si la semana ya existe (Modos 1, 2 y 3),
+  reintentando XCODES + CHARS para filas en NANKEY <= 0 y auto-corrigiendo ITEM_TYPE.
 - Primario: RAWDATA INNER JOIN BUFFERDETAIL | Fallback: HISTORIAL_ORACLE + {esquema}.DESCRIPTIONS (INNER JOIN).
+- Exportación Parquet con esquema estricto vía DuckDB (cero columnas float64 en campos de texto vacíos).
 """
 
 import glob
@@ -45,16 +46,67 @@ COLS_BASE = [
     "AC_CREFDEPTDESCRIPTION", "EAN_FROM_MELI",
 ]
 
+SQL_ITEM_TYPE = """
+    CASE
+        WHEN REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^[0-9]+')
+         AND NOT REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^(9{4,}|0{4,})([^0-9]|$)')
+         AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%CONSOLIDADO%'
+         AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%CONSOLIDATED%'
+         AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%OUT MARKET%'
+         AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%(OUT)%'
+         AND UPPER(TRIM(COALESCE(CAST(PC AS VARCHAR), ''))) != 'SIN CLASIFICAR'
+            THEN 'Standard'
+        ELSE 'Consolidated'
+    END
+"""
+
 _lotes = lambda lst, n=LOTE_IN: (lst[i : i + n] for i in range(0, len(lst), n))
 _esc = lambda v: str(v).replace("'", "''")
 _key = lambda v: "" if v is None or pd.isna(v) else (str(v).strip().lstrip("0") or str(v).strip())
 _clean = lambda v: None if v is None or pd.isna(v) or not str(v).strip() else str(v).strip()
 
 
+def _sql_txt(col: str) -> str:
+    return (
+        f"CASE WHEN {col} IS NULL OR LOWER(TRIM(CAST({col} AS VARCHAR))) IN ('', 'nan', 'none', '<na>') "
+        f"THEN NULL ELSE TRIM(CAST({col} AS VARCHAR)) END"
+    )
+
+
+def _sql_norm_prev(tabla: str) -> str:
+    return f"""
+        SELECT
+            {_sql_txt('PAIS')} AS PAIS,
+            CAST(PERIODOS AS BIGINT) AS PERIODOS,
+            {_sql_txt('UPC')} AS UPC,
+            {_sql_txt('CB_RAW')} AS CB_RAW,
+            {_sql_txt('SEQ')} AS SEQ,
+            {_sql_txt('TYPE_CB')} AS TYPE_CB,
+            {_sql_txt('ID_CADENA')} AS ID_CADENA,
+            ROUND(CAST(UNIDADES AS DOUBLE), 2) AS UNIDADES,
+            ROUND(CAST(VTS_VALOR AS DOUBLE), 2) AS VTS_VALOR,
+            CAST(TRANSACCIONES AS BIGINT) AS TRANSACCIONES,
+            CAST(NANKEY_ORIGINAL AS BIGINT) AS NANKEY_ORIGINAL,
+            CAST(NANKEY AS BIGINT) AS NANKEY,
+            CAST(COALESCE(RESCATADO_XCODES, FALSE) AS BOOLEAN) AS RESCATADO_XCODES,
+            {_sql_txt('AC_CREFDESCRIPTION')} AS AC_CREFDESCRIPTION,
+            {_sql_txt('AC_CREFDEPTCODE')} AS AC_CREFDEPTCODE,
+            {_sql_txt('AC_CREFDEPTDESCRIPTION')} AS AC_CREFDEPTDESCRIPTION,
+            {_sql_txt('EAN_FROM_MELI')} AS EAN_FROM_MELI,
+            {_sql_txt('PC')} AS PC,
+            {_sql_txt('CATEGORIA')} AS CATEGORIA,
+            {SQL_ITEM_TYPE} AS ITEM_TYPE
+        FROM {tabla}
+    """
+
+
 def _calc_item_type(pc) -> str:
     s = _clean(pc) or ""
-    if re.match(r"^[0-9]+", s) and not re.match(r"^(99999|00000)([^0-9]|$)", s):
-        if not any(k in s.upper() for k in ("CONSOLIDADO", "OUT MARKET", "(OUT)")):
+    u = s.upper()
+    if not s or u == "SIN CLASIFICAR":
+        return "Consolidated"
+    if re.match(r"^[0-9]+", s) and not re.match(r"^(9{4,}|0{4,})([^0-9]|$)", s):
+        if not any(k in u for k in ("CONSOLIDADO", "CONSOLIDATED", "OUT MARKET", "(OUT)")):
             return "Standard"
     return "Consolidated"
 
@@ -145,6 +197,19 @@ def _guardar_cache_desc(pais: str, mapa: dict):
     )
     df_c.to_parquet(ruta + ".tmp", index=False, compression="zstd")
     os.replace(ruta + ".tmp", ruta)
+
+
+def _guardar_parquet_estricto(con, df: pd.DataFrame, ruta_dst: str):
+    tmp = ruta_dst + ".tmp"
+    con.register("_df_save_t", df)
+    try:
+        con.execute(
+            f"COPY ({_sql_norm_prev('_df_save_t')}) TO '{tmp.replace(os.sep, '/')}' "
+            f"(FORMAT PARQUET, COMPRESSION ZSTD);"
+        )
+    finally:
+        con.unregister("_df_save_t")
+    os.replace(tmp, ruta_dst)
 
 
 def _consultar_semana_base(cur, con, esquema: str, cadena: str, batch: str, pais: str, per: int) -> tuple:
@@ -355,44 +420,60 @@ def _enriquecer_chars(cur, esquema: str, pais: str, df: pd.DataFrame) -> pd.Data
     return df
 
 
-def _reintentar_xcodes_df(cur, esquema: str, cadena: str, pais: str, df_h: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+def _reintentar_xcodes_df(cur, esquema: str, cadena: str, pais: str, df_h: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
+    """
+    Reintenta XCODES + CHARS sobre filas con NANKEY <= 0 y recalcula ITEM_TYPE en todo el DataFrame
+    para auto-corregir cualquier 999999/CONSOLIDATED guardado previamente como Standard.
+    Retorna (df_actualizado, n_rescatadas_xcodes, n_corregidas_item_type).
+    """
     df_h = df_h.copy()
     df_h["NANKEY"] = pd.to_numeric(df_h["NANKEY"], errors="coerce").fillna(-1).astype("int64")
-    mask_neg = df_h["NANKEY"] <= 0
-    if not mask_neg.any():
-        return df_h, 0
-
-    print(f"  -> [REINTENTO XCODES] {int(mask_neg.sum()):,} filas aún en -1 en checkpoint/historial...", flush=True)
-    sub = _rescatar_xcodes(cur, esquema, cadena, df_h.loc[mask_neg, ["CB_RAW"]].assign(NANKEY_ORIGINAL=-1))
-    idx_ok = sub.index[sub["NANKEY"] > 0]
-    if not len(idx_ok):
-        return df_h, 0
-
-    sub_ok = _enriquecer_chars(cur, esquema, pais, sub.loc[idx_ok, ["NANKEY"]].copy())
     for col in ("PC", "CATEGORIA", "ITEM_TYPE"):
         if col in df_h.columns:
             df_h[col] = df_h[col].astype("object")
     if "RESCATADO_XCODES" in df_h.columns:
         df_h["RESCATADO_XCODES"] = df_h["RESCATADO_XCODES"].fillna(False).astype(bool)
 
-    df_h.loc[idx_ok, "NANKEY"] = sub_ok["NANKEY"].astype("int64").values
-    df_h.loc[idx_ok, "RESCATADO_XCODES"] = True
-    df_h.loc[idx_ok, "PC"] = sub_ok["PC"].values
-    df_h.loc[idx_ok, "CATEGORIA"] = sub_ok["CATEGORIA"].values
-    df_h.loc[idx_ok, "ITEM_TYPE"] = sub_ok["PC"].map(_calc_item_type).values
-    return df_h, len(idx_ok)
+    n_resc = 0
+    mask_neg = df_h["NANKEY"] <= 0
+    if mask_neg.any():
+        print(f"  -> [REINTENTO XCODES] {int(mask_neg.sum()):,} filas aún en -1 en checkpoint/historial...", flush=True)
+        sub = _rescatar_xcodes(cur, esquema, cadena, df_h.loc[mask_neg, ["CB_RAW"]].assign(NANKEY_ORIGINAL=-1))
+        idx_ok = sub.index[sub["NANKEY"] > 0]
+        if len(idx_ok):
+            sub_ok = _enriquecer_chars(cur, esquema, pais, sub.loc[idx_ok, ["NANKEY"]].copy())
+            df_h.loc[idx_ok, "NANKEY"] = sub_ok["NANKEY"].astype("int64").values
+            df_h.loc[idx_ok, "RESCATADO_XCODES"] = True
+            df_h.loc[idx_ok, "PC"] = sub_ok["PC"].values
+            df_h.loc[idx_ok, "CATEGORIA"] = sub_ok["CATEGORIA"].values
+            n_resc = len(idx_ok)
+
+    n_fix_it = 0
+    if "PC" in df_h.columns:
+        nuevo_it = df_h["PC"].map(_calc_item_type)
+        if "ITEM_TYPE" in df_h.columns:
+            n_fix_it = int((df_h["ITEM_TYPE"].fillna("").astype(str) != nuevo_it.astype(str)).sum())
+        else:
+            n_fix_it = len(df_h)
+        if n_fix_it > 0:
+            df_h["ITEM_TYPE"] = nuevo_it.values
+            print(f"  -> [AUTO-FIX ITEM_TYPE] {n_fix_it:,} filas recalculadas (ej. 999999/CONSOLIDATED -> Consolidated).", flush=True)
+
+    return df_h, n_resc, n_fix_it
 
 
-def _reintentar_historial(cur, esquema: str, cadena: str, pais: str, ruta_pq: str) -> str:
+def _reintentar_historial(con, cur, esquema: str, cadena: str, pais: str, ruta_pq: str) -> str:
     df_h = pd.read_parquet(ruta_pq)
-    df_h, rescatadas = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_h)
-    if not rescatadas:
+    df_h, rescatadas, fix_it = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_h)
+    if not rescatadas and not fix_it:
         return ruta_pq
 
     ruta_act = ruta_parquet_semanal(pais, int(df_h["PERIODOS"].max()))
-    df_h.to_parquet(ruta_act + ".tmp", index=False, compression="zstd")
-    os.replace(ruta_act + ".tmp", ruta_act)
-    print(f"  -> [HISTORIAL ACTUALIZADO] +{rescatadas:,} rescatadas -> {ruta_act}", flush=True)
+    _guardar_parquet_estricto(con, df_h, ruta_act)
+    print(
+        f"  -> [HISTORIAL ACTUALIZADO] XCODES=+{rescatadas:,} | Fix ITEM_TYPE={fix_it:,} -> {ruta_act}",
+        flush=True,
+    )
     return ruta_act
 
 
@@ -436,7 +517,7 @@ def extraer_datos_oracle(
 
     con = duckdb.connect()
     con.execute("PRAGMA threads = 8;")
-    dfs_nuevos, df_previo, ruta_reusada = [], None, None
+    dfs_nuevos, dfs_previos, ruta_reusada = [], [], None
 
     dsn = f"{ORACLE_HOST}:{ORACLE_PORT}/{ORACLE_SERVICE}"
     with oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=dsn) as conn:
@@ -459,7 +540,7 @@ def extraer_datos_oracle(
                     continue
                 if hit := _buscar_periodo_historial(con, pais, per):
                     print(f"[REUTILIZADO HISTORIAL] {os.path.basename(hit)} ({time.time() - tw:.1f}s)", flush=True)
-                    ruta_reusada = _reintentar_historial(cur, esquema, cadena, pais, hit)
+                    ruta_reusada = _reintentar_historial(con, cur, esquema, cadena, pais, hit)
                     break
                 df_w, fuente = _consultar_semana_base(cur, con, esquema, cadena, batch, pais, per)
                 if df_w.empty:
@@ -485,12 +566,13 @@ def extraer_datos_oracle(
                 }
                 if ya:
                     print(f"-> [CHECKPOINT] Reutilizando {len(ya)}/{len(sems_obj)} semanas.", flush=True)
-                    df_previo = con.execute(
+                    df_p = con.execute(
                         f"SELECT * FROM read_parquet('{out_leg}') WHERE PERIODOS IN ({per_sql})"
                     ).fetchdf()
-                    df_previo, n_resc = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_previo)
-                    if n_resc:
-                        print(f"  -> [CHECKPOINT ACTUALIZADO] +{n_resc:,} filas rescatadas en XCODES.", flush=True)
+                    df_p, n_resc, n_fix = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_p)
+                    if n_resc or n_fix:
+                        print(f"  -> [CHECKPOINT ACTUALIZADO] XCODES=+{n_resc:,} | Fix ITEM_TYPE={n_fix:,}", flush=True)
+                    dfs_previos.append(df_p)
 
             pend = [(w, p) for w, p in sems_obj if p not in ya]
             for i, (w, per) in enumerate(pend, 1):
@@ -498,6 +580,14 @@ def extraer_datos_oracle(
                 print(f"[{i}/{len(pend)}] W{w} (P{per})...", end=" ", flush=True)
                 if not _hay_raw(per):
                     print(f"[0 SKUs] ({time.time() - tw:.1f}s)", flush=True)
+                    continue
+                if hit := _buscar_periodo_historial(con, pais, per):
+                    print(f"[REUTILIZADO HISTORIAL] {os.path.basename(hit)} ({time.time() - tw:.1f}s)", flush=True)
+                    df_h = pd.read_parquet(hit)
+                    df_h, n_resc, n_fix = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_h)
+                    if n_resc or n_fix:
+                        print(f"  -> [HISTORIAL RECALCULADO] XCODES=+{n_resc:,} | Fix ITEM_TYPE={n_fix:,}", flush=True)
+                    dfs_previos.append(df_h)
                     continue
                 df_w, fuente = _consultar_semana_base(cur, con, esquema, cadena, batch, pais, per)
                 if not df_w.empty:
@@ -519,6 +609,7 @@ def extraer_datos_oracle(
         con.close()
         return res
 
+    df_previo = pd.concat(dfs_previos, ignore_index=True) if dfs_previos else None
     if df_new is None and (df_previo is None or df_previo.empty):
         print(f"[ALERTA] 0 registros encontrados para {pais}.", flush=True)
         con.close()
@@ -527,7 +618,8 @@ def extraer_datos_oracle(
     tablas = []
     if df_previo is not None and not df_previo.empty:
         con.register("df_prev_t", df_previo)
-        tablas.append("SELECT * FROM df_prev_t")
+        con.execute(f"CREATE OR REPLACE TABLE prev_norm AS {_sql_norm_prev('df_prev_t')};")
+        tablas.append("SELECT * FROM prev_norm")
     if df_new is not None:
         con.register("df_new_t", df_new)
         con.execute(f"""
@@ -539,19 +631,13 @@ def extraer_datos_oracle(
                    ROUND(CAST(UNIDADES AS DOUBLE), 2) AS UNIDADES, ROUND(CAST(VTS_VALOR AS DOUBLE), 2) AS VTS_VALOR,
                    CAST(TRANSACCIONES AS BIGINT) AS TRANSACCIONES, CAST(NANKEY_ORIGINAL AS BIGINT) AS NANKEY_ORIGINAL,
                    CAST(NANKEY AS BIGINT) AS NANKEY, CAST(RESCATADO_XCODES AS BOOLEAN) AS RESCATADO_XCODES,
-                   CAST(AC_CREFDESCRIPTION AS VARCHAR) AS AC_CREFDESCRIPTION,
-                   CAST(AC_CREFDEPTCODE AS VARCHAR) AS AC_CREFDEPTCODE,
-                   CAST(AC_CREFDEPTDESCRIPTION AS VARCHAR) AS AC_CREFDEPTDESCRIPTION,
-                   NULLIF(TRIM(CAST(EAN_FROM_MELI AS VARCHAR)), '') AS EAN_FROM_MELI,
-                   CAST(PC AS VARCHAR) AS PC, CAST(CATEGORIA AS VARCHAR) AS CATEGORIA,
-                   CASE
-                       WHEN REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^[0-9]+')
-                        AND NOT REGEXP_MATCHES(TRIM(COALESCE(CAST(PC AS VARCHAR), '')), '^(99999|00000)([^0-9]|$)')
-                        AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%CONSOLIDADO%'
-                        AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%OUT MARKET%'
-                        AND UPPER(COALESCE(CAST(PC AS VARCHAR), '')) NOT LIKE '%(OUT)%'
-                           THEN 'Standard' ELSE 'Consolidated'
-                   END AS ITEM_TYPE
+                   {_sql_txt('AC_CREFDESCRIPTION')} AS AC_CREFDESCRIPTION,
+                   {_sql_txt('AC_CREFDEPTCODE')} AS AC_CREFDEPTCODE,
+                   {_sql_txt('AC_CREFDEPTDESCRIPTION')} AS AC_CREFDEPTDESCRIPTION,
+                   {_sql_txt('EAN_FROM_MELI')} AS EAN_FROM_MELI,
+                   {_sql_txt('PC')} AS PC,
+                   {_sql_txt('CATEGORIA')} AS CATEGORIA,
+                   {SQL_ITEM_TYPE} AS ITEM_TYPE
             FROM df_new_t
         """)
         tablas.append("SELECT * FROM new_norm")
