@@ -22,7 +22,7 @@ Coloca estas carpetas/archivos en la raíz del proyecto (junto a los `.py` y los
 * `SNAPSHOTS_90/` — Cortes ligeros del 90/90 previo para Gate 2.
 * `CACHE_ORACLE/` — Cachés de `CHARS` y `DESCRIPTIONS` (evitan re-consultar Oracle).
 * `estado_pipeline.json` — Trazabilidad de semanas aprobadas y países en `STAND_BY_GATE1`.
-* *(Opcional)* `HISTORIAL_SKUS_90/` — Solo si vas a correr el comparativo de nuevos (`[4] COMP 90` o al final de Fase 2).
+*`HISTORIAL_SKUS_90/` — Solo si vas a correr el comparativo de nuevos (`[4] COMP 90` o al final de Fase 2).
 
 **Dependencias (Python 3.10+):**
 ```bash
