@@ -109,4 +109,4 @@ pip install duckdb oracledb pandas pyarrow xlsxwriter python-calamine openpyxl
 * **Semanas correlativas vs. anuales:** el **Modo 2 de Fase 1** pide **semana correlativa** (ancla `W1 2025 = P2348`; ej. `103` = `W51 2026 / P2450`, `104` = `W52 2026 / P2451`). Los nombres de archivo y `[4] COMP 90` usan **semana anual** (`W51`).
 * **Reintento automático de `-1`:** si vuelves a correr Fase 1 (Modo 1, 2 o 3) sobre una semana que ya existe en checkpoint/historial con filas en `-1`, solo re-consulta `XCODES + CHARS` sin bajar todo de nuevo.
 * **Fallback si `BUFFERDETAIL` ya se purgó:** `ext_oracle_data.py` consulta automáticamente `HISTORIAL_ORACLE` + `CACHE_ORACLE` + `{esquema}.DESCRIPTIONS` (con checkpoint cada 50 lotes, reanudable).
-* **Antes de ejecutar:** valida VPN activa (Oracle + SMB) y cierra cualquier Excel/CSV del pipeline que tengas abierto para evitar `PermissionError`.
+* **Antes de ejecutar:** valida VPN activa (Oracle + VM SMB) y cierra cualquier Excel/CSV del pipeline que tengas abierto para evitar `PermissionError`.
