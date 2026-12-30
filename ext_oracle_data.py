@@ -1,18 +1,39 @@
 # -*- coding: utf-8 -*-
 """
 EXTRACTOR SEMANAL ENRIQUECIDO (ORACLE -> DUCKDB -> PARQUET)
-- Reutiliza HISTORIAL_ORACLE/{PAIS} si la semana ya existe (reintentando XCODES+CHARS si quedan -1).
+- Reutiliza HISTORIAL_ORACLE/{PAIS} o checkpoint local si la semana ya existe,
+  reintentando XCODES + CHARS automáticamente siempre que queden filas en NANKEY <= 0.
 - Primario: RAWDATA INNER JOIN BUFFERDETAIL | Fallback: HISTORIAL_ORACLE + {esquema}.DESCRIPTIONS (INNER JOIN).
 """
 
-import glob, json, os, re, shutil, time
-import duckdb, oracledb, pandas as pd
+import glob
+import json
+import os
+import re
+import shutil
+import time
+import duckdb
+import oracledb
+import pandas as pd
 
 from config import (
-    CACHE_CHARS_DIR, DIR_HISTORIAL_ORACLE, MAPA_PAIS_COMPLETO,
-    ORACLE_HOST, ORACLE_PASSWORD, ORACLE_PORT, ORACLE_SERVICE, ORACLE_USER,
-    PAISES, SEMANA_FIN, SEMANA_INICIO, SOLO_ULTIMA_SEMANA, TOTAL_SEMANAS_META,
-    USAR_RANGO_SEMANAS, etiqueta_semana_anual, periodo_a_semana, semana_a_periodo,
+    CACHE_CHARS_DIR,
+    DIR_HISTORIAL_ORACLE,
+    MAPA_PAIS_COMPLETO,
+    ORACLE_HOST,
+    ORACLE_PASSWORD,
+    ORACLE_PORT,
+    ORACLE_SERVICE,
+    ORACLE_USER,
+    PAISES,
+    SEMANA_FIN,
+    SEMANA_INICIO,
+    SOLO_ULTIMA_SEMANA,
+    TOTAL_SEMANAS_META,
+    USAR_RANGO_SEMANAS,
+    etiqueta_semana_anual,
+    periodo_a_semana,
+    semana_a_periodo,
 )
 from state_manager import asegurar_directorios, ruta_parquet_semanal
 
@@ -55,14 +76,21 @@ def _sql_raw_sem(esquema: str, cadena: str, per: int) -> str:
 
 def _esquema_ok(con, ruta: str) -> bool:
     try:
-        cols = {r[0].upper() for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{ruta.replace(os.sep, '/')}')").fetchall()}
+        cols = {
+            r[0].upper()
+            for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{ruta.replace(os.sep, '/')}')").fetchall()
+        }
         return REQ_COLS.issubset(cols)
     except Exception:
         return False
 
 
 def _buscar_periodo_historial(con, pais: str, per: int) -> str | None:
-    cands = sorted(glob.glob(os.path.join(DIR_HISTORIAL_ORACLE, pais, f"raw_{pais}_*_P{per}*.parquet")), key=os.path.getmtime, reverse=True)
+    cands = sorted(
+        glob.glob(os.path.join(DIR_HISTORIAL_ORACLE, pais, f"raw_{pais}_*_P{per}*.parquet")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
     for ruta in cands:
         if not _esquema_ok(con, ruta):
             continue
@@ -111,7 +139,10 @@ def _precargar_desc_historial(con, pais: str, mapa: dict) -> int:
 def _guardar_cache_desc(pais: str, mapa: dict):
     os.makedirs(CACHE_CHARS_DIR, exist_ok=True)
     ruta = os.path.join(CACHE_CHARS_DIR, f"cache_descriptions_{pais}.parquet")
-    df_c = pd.DataFrame([(k, *v) for k, v in mapa.items() if v[0]], columns=["__K__", "R_DESC", "R_DCODE", "R_DDESC", "R_EAN"])
+    df_c = pd.DataFrame(
+        [(k, *v) for k, v in mapa.items() if v[0]],
+        columns=["__K__", "R_DESC", "R_DCODE", "R_DDESC", "R_EAN"],
+    )
     df_c.to_parquet(ruta + ".tmp", index=False, compression="zstd")
     os.replace(ruta + ".tmp", ruta)
 
@@ -200,7 +231,11 @@ def _consultar_semana_base(cur, con, esquema: str, cadena: str, batch: str, pais
                 _guardar_cache_desc(pais, mapa)
                 dt = time.time() - t0
                 eta = (len(lotes) - idx) / max(idx / max(dt, 0.1), 0.01)
-                print(f"     lote DESC {idx:,}/{len(lotes):,} ({idx/len(lotes)*100:.1f}%) | Con desc: {hits:,} | {dt:.1f}s | ETA: {eta:.0f}s", flush=True)
+                print(
+                    f"     lote DESC {idx:,}/{len(lotes):,} ({idx/len(lotes)*100:.1f}%) | "
+                    f"Con desc: {hits:,} | {dt:.1f}s | ETA: {eta:.0f}s",
+                    flush=True,
+                )
     elif de_hist:
         _guardar_cache_desc(pais, mapa)
 
@@ -211,7 +246,11 @@ def _consultar_semana_base(cur, con, esquema: str, cadena: str, batch: str, pais
     if df_desc.empty:
         return pd.DataFrame(), f"{esquema}.DESCRIPTIONS"
     df_out = df_raw.merge(df_desc, on="__K__", how="inner").drop(columns=["__K__"])
-    print(f"  -> [FALLBACK {esquema}.DESCRIPTIONS] INNER JOIN: {len(df_out):,} filas (descartadas sin desc: {len(df_raw) - len(df_out):,})", flush=True)
+    print(
+        f"  -> [FALLBACK {esquema}.DESCRIPTIONS] INNER JOIN: {len(df_out):,} filas "
+        f"(descartadas sin desc: {len(df_raw) - len(df_out):,})",
+        flush=True,
+    )
     return df_out[COLS_BASE], f"{esquema}.DESCRIPTIONS"
 
 
@@ -246,7 +285,11 @@ def _rescatar_xcodes(cur, esquema: str, cadena: str, df: pd.DataFrame) -> pd.Dat
         df.loc[resc.index, "NANKEY"] = resc.astype("int64")
         df.loc[resc.index, "RESCATADO_XCODES"] = True
 
-    print(f"  -> [XCODES] Rescatados: {int(df['RESCATADO_XCODES'].sum()):,} | Siguen en -1: {int((df['NANKEY'] <= 0).sum()):,}", flush=True)
+    print(
+        f"  -> [XCODES] Rescatados: {int(df['RESCATADO_XCODES'].sum()):,} | "
+        f"Siguen en -1: {int((df['NANKEY'] <= 0).sum()):,}",
+        flush=True,
+    )
     return df
 
 
@@ -272,7 +315,11 @@ def _enriquecer_chars(cur, esquema: str, pais: str, df: pd.DataFrame) -> pd.Data
 
     nks_ok = df.loc[df["NANKEY"] > 0, "NANKEY"].unique().tolist()
     pend = [int(nk) for nk in nks_ok if str(int(nk)) not in mapa]
-    print(f"  -> [CHARS] NANKEYs: {len(nks_ok):,} | Caché: {len(nks_ok) - len(pend):,} | Oracle: {len(pend):,} (PC={id_pc}, CAT={id_cat})", flush=True)
+    print(
+        f"  -> [CHARS] NANKEYs: {len(nks_ok):,} | Caché: {len(nks_ok) - len(pend):,} | "
+        f"Oracle: {len(pend):,} (PC={id_pc}, CAT={id_cat})",
+        flush=True,
+    )
 
     cids = [c for c in (id_pc, id_cat) if c is not None]
     if pend and cids:
@@ -308,29 +355,44 @@ def _enriquecer_chars(cur, esquema: str, pais: str, df: pd.DataFrame) -> pd.Data
     return df
 
 
-def _reintentar_historial(cur, esquema: str, cadena: str, pais: str, ruta_pq: str) -> str:
-    df_h = pd.read_parquet(ruta_pq)
+def _reintentar_xcodes_df(cur, esquema: str, cadena: str, pais: str, df_h: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    df_h = df_h.copy()
     df_h["NANKEY"] = pd.to_numeric(df_h["NANKEY"], errors="coerce").fillna(-1).astype("int64")
     mask_neg = df_h["NANKEY"] <= 0
     if not mask_neg.any():
-        return ruta_pq
+        return df_h, 0
 
-    print(f"  -> [REINTENTO XCODES] {int(mask_neg.sum()):,} filas aún en -1 en historial...", flush=True)
+    print(f"  -> [REINTENTO XCODES] {int(mask_neg.sum()):,} filas aún en -1 en checkpoint/historial...", flush=True)
     sub = _rescatar_xcodes(cur, esquema, cadena, df_h.loc[mask_neg, ["CB_RAW"]].assign(NANKEY_ORIGINAL=-1))
     idx_ok = sub.index[sub["NANKEY"] > 0]
     if not len(idx_ok):
-        return ruta_pq
+        return df_h, 0
 
     sub_ok = _enriquecer_chars(cur, esquema, pais, sub.loc[idx_ok, ["NANKEY"]].copy())
-    df_h.loc[idx_ok, ["NANKEY", "RESCATADO_XCODES", "PC", "CATEGORIA"]] = list(
-        zip(sub_ok["NANKEY"], [True] * len(idx_ok), sub_ok["PC"], sub_ok["CATEGORIA"])
-    )
+    for col in ("PC", "CATEGORIA", "ITEM_TYPE"):
+        if col in df_h.columns:
+            df_h[col] = df_h[col].astype("object")
+    if "RESCATADO_XCODES" in df_h.columns:
+        df_h["RESCATADO_XCODES"] = df_h["RESCATADO_XCODES"].fillna(False).astype(bool)
+
+    df_h.loc[idx_ok, "NANKEY"] = sub_ok["NANKEY"].astype("int64").values
+    df_h.loc[idx_ok, "RESCATADO_XCODES"] = True
+    df_h.loc[idx_ok, "PC"] = sub_ok["PC"].values
+    df_h.loc[idx_ok, "CATEGORIA"] = sub_ok["CATEGORIA"].values
     df_h.loc[idx_ok, "ITEM_TYPE"] = sub_ok["PC"].map(_calc_item_type).values
+    return df_h, len(idx_ok)
+
+
+def _reintentar_historial(cur, esquema: str, cadena: str, pais: str, ruta_pq: str) -> str:
+    df_h = pd.read_parquet(ruta_pq)
+    df_h, rescatadas = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_h)
+    if not rescatadas:
+        return ruta_pq
 
     ruta_act = ruta_parquet_semanal(pais, int(df_h["PERIODOS"].max()))
     df_h.to_parquet(ruta_act + ".tmp", index=False, compression="zstd")
     os.replace(ruta_act + ".tmp", ruta_act)
-    print(f"  -> [HISTORIAL ACTUALIZADO] +{len(idx_ok):,} rescatadas -> {ruta_act}", flush=True)
+    print(f"  -> [HISTORIAL ACTUALIZADO] +{rescatadas:,} rescatadas -> {ruta_act}", flush=True)
     return ruta_act
 
 
@@ -407,14 +469,28 @@ def extraer_datos_oracle(
                 dfs_nuevos.append(df_w)
                 break
         else:
-            sems_obj = [(i + 1, semanas[i]) for i in range(max(1, int(sem_inicio)) - 1, min(len(semanas), int(sem_fin)))] if usar_rango else list(enumerate(semanas, 1))
+            sems_obj = (
+                [(i + 1, semanas[i]) for i in range(max(1, int(sem_inicio)) - 1, min(len(semanas), int(sem_fin)))]
+                if usar_rango
+                else list(enumerate(semanas, 1))
+            )
             per_sql = ",".join(str(p) for _, p in sems_obj)
             ya = set()
             if os.path.exists(out_leg) and _esquema_ok(con, out_leg):
-                ya = {int(r[0]) for r in con.execute(f"SELECT DISTINCT PERIODOS FROM read_parquet('{out_leg}') WHERE PERIODOS IN ({per_sql})").fetchall()}
+                ya = {
+                    int(r[0])
+                    for r in con.execute(
+                        f"SELECT DISTINCT PERIODOS FROM read_parquet('{out_leg}') WHERE PERIODOS IN ({per_sql})"
+                    ).fetchall()
+                }
                 if ya:
                     print(f"-> [CHECKPOINT] Reutilizando {len(ya)}/{len(sems_obj)} semanas.", flush=True)
-                    df_previo = con.execute(f"SELECT * FROM read_parquet('{out_leg}') WHERE PERIODOS IN ({per_sql})").fetchdf()
+                    df_previo = con.execute(
+                        f"SELECT * FROM read_parquet('{out_leg}') WHERE PERIODOS IN ({per_sql})"
+                    ).fetchdf()
+                    df_previo, n_resc = _reintentar_xcodes_df(cur, esquema, cadena, pais, df_previo)
+                    if n_resc:
+                        print(f"  -> [CHECKPOINT ACTUALIZADO] +{n_resc:,} filas rescatadas en XCODES.", flush=True)
 
             pend = [(w, p) for w, p in sems_obj if p not in ya]
             for i, (w, per) in enumerate(pend, 1):
@@ -430,7 +506,11 @@ def extraer_datos_oracle(
                 else:
                     print(f"[0 filas tras {fuente}] ({time.time() - tw:.1f}s)", flush=True)
 
-        df_new = _enriquecer_chars(cur, esquema, pais, _rescatar_xcodes(cur, esquema, cadena, pd.concat(dfs_nuevos, ignore_index=True))) if dfs_nuevos else None
+        df_new = (
+            _enriquecer_chars(cur, esquema, pais, _rescatar_xcodes(cur, esquema, cadena, pd.concat(dfs_nuevos, ignore_index=True)))
+            if dfs_nuevos
+            else None
+        )
         cur.close()
 
     if ruta_reusada:
@@ -479,7 +559,11 @@ def extraer_datos_oracle(
     con.execute(f"CREATE OR REPLACE TABLE extraccion_final AS {' UNION ALL '.join(tablas)};")
     max_p, min_p = con.execute("SELECT MAX(PERIODOS), MIN(PERIODOS) FROM extraccion_final").fetchone()
     tag_act = etiqueta_semana_anual(int(max_p))
-    tag = f"{tag_act}_P{int(max_p)}" if (solo_ultima_semana or int(min_p) == int(max_p)) else f"{etiqueta_semana_anual(int(min_p))}-{tag_act}_P{int(max_p)}"
+    tag = (
+        f"{tag_act}_P{int(max_p)}"
+        if (solo_ultima_semana or int(min_p) == int(max_p))
+        else f"{etiqueta_semana_anual(int(min_p))}-{tag_act}_P{int(max_p)}"
+    )
 
     ruta_v = ruta_parquet_semanal(pais, int(max_p), tag_modo=tag)
     con.execute(f"COPY extraccion_final TO '{ruta_v.replace(os.sep, '/')}' (FORMAT PARQUET, COMPRESSION ZSTD);")
