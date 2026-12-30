@@ -58,7 +58,7 @@ pip install duckdb oracledb pandas pyarrow xlsxwriter python-calamine openpyxl
    * Corre `[5]` (o directo `python recuperador_gate1.py MEX`): inyecta los `NANKEY`, consulta `PC/CATEGORIA` en Oracle, recalcula `ITEM_TYPE`, corre Gate 2 y exporta el Nuevo RR29.
    * Si aún quedan `-1`, pregunta en consola si deseas forzar la exportación del CSV con faltantes (`[s/N]`).
 
-3. **Paso externo:** correr procesado de RR29 luego predicción y corrección de `CATEGORIA_NIQ` y dejar el `.parquet` en `BAU MELI\PREDICCION_CAT_CORREGIDA\`.
+3. **Paso externo:** correr procesado de RR29 luego predicción de LIDWINA y corrección de `CATEGORIA_NIQ` y dejar el `.parquet` en `BAU MELI\PREDICCION_CAT_CORREGIDA\`.
 
 4. **`[2] FASE 2` (Balanceo ACV 90.99% + Entregable)**
    * Eliges país(es) y si corre comparativo de nuevos al cierre (`[S/n]`).
